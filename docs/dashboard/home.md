@@ -141,13 +141,6 @@ LG's search needs the TV online and LG's search server (`gb.nextlgsdp.com` on a 
 
 Internet TV places channels from your IPTV provider into a dedicated row on Glasshouse Home, positioned below Channels. Glasshouse does not bundle playlists or channels; you provide your own **M3U playlist link** or **Xtream Codes login** in the **Internet TV** section of the **Home** tab, along with an optional XMLTV guide link (Xtream logins include their own guide automatically).
 
-MTVA's free live channels, M1, M2, M5 and Duna, come as a playlist from the
-TV itself: add `http://127.0.0.1:8080/api/mtva/playlist.m3u` as an M3U link.
-MédiaKlikk gives each channel's stream only to the address that asks for it
-and only for a while, so each channel points back at Glasshouse, which asks
-MédiaKlikk for a fresh one as the channel starts. M4 Sport and Duna World are
-not offered: MédiaKlikk gives them to its own player only.
-
 * **Background sync:** The playlist is parsed locally on the TV upon entry and refreshed automatically every night; the TV guide (XMLTV) is updated every six hours.
 * **Account status:** Each configured playlist displays its live channel count, last sync timestamp, subscription expiry date, and maximum simultaneous streams allowed.
 * **Playlist actions:**
