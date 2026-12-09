@@ -15,6 +15,7 @@ var fs = require('fs');
 var mkdirp = require('./util').mkdirp;
 var readTrimmed = require('./util').readTrimmed;
 var unlinkQuiet = require('./util').unlinkQuiet;
+var writeJsonAtomic = require('./util').writeJsonAtomic;
 var path = require('path');
 var execFile = require('child_process').execFile;
 var power = require('./power');
@@ -22,12 +23,20 @@ var idlesaver = require('./idlesaver');
 var names = require('./names');
 var saverPowerOff = require('./saverpoweroff');
 var qmlcheck = require('./qmlcheck');
+var homeWallpapers = require('./home-wallpapers');
+var art = require('./art');
 
 var SCREENSAVER_APP_ID = 'com.webos.app.screensaver';
 var SCREENSAVER_APP_DIR = '/usr/palm/applications/' + SCREENSAVER_APP_ID;
 var SCREENSAVER_DIR = '/var/lib/tvweb/screensaver';
 var SCREENSAVER_MARKER = '.tvweb-screensaver';
 var SCREENSAVER_LEVEL_MARKER = '.tvweb-brightness';
+var SCREENSAVER_ENTITIES_FILE = '/var/lib/tvweb/screensaver-entities.json';
+var SCREENSAVER_COLORS_FILE = '/var/lib/tvweb/screensaver-colors.json';
+/** @type {null|function(): Array<{url: string, name: string}>} */
+var newsFeedsFn = null;
+/** @type {typeof import('./haentity') | null} */
+var haEntityModule = null;
 /*
  * Brightness is a percentage. Glasshouse's own are drawn at two levels, each
  * tuned by hand, their dim one about two thirds as bright as their bright
@@ -59,6 +68,10 @@ var SWITCH_TIMEOUT_MS = 150000;
 var CLOSE_LOOKS = 16;
 // After a switch, before the new one is asked for in place of one closed for it.
 var SHOW_AGAIN_MS = 3000;
+// screenmanager may not be up yet when the server starts at boot.
+var VIDEO_MODE_TRIES = 6;
+var videoModeRetryMs = 10000;
+var VIDEO_IMPORT = /^\s*import\s+QtMultimedia\b/m;
 // How long tvpower may sit at "Screen Saver Ready" before it counts as stuck.
 var STUCK_CHECK_MS = 3000;
 var SWITCHING_ERROR = msg('srv.saver.switching', 'The TV is still switching screen savers. Try again in a minute.');
@@ -87,6 +100,18 @@ var RANDOM = {
 var RANDOM_CONFIG_FILE = '/var/lib/tvweb/screensaver-random.json';
 var randomConfigFile = RANDOM_CONFIG_FILE;
 var wasInScreenSaver = false;
+/*
+ * LG's own screen saver ends itself when the Magic Remote's pointer appears,
+ * by asking tvpower to turnOnScreen; tvpower ends it on a key by itself, and
+ * on a C2 (webOS 9.2.2) on a click, but not on the pointer moving, nor on a
+ * click on a C3 (webOS 11.2.0, #1364). So while one of these screen savers
+ * shows, the remote's input devices are watched and the pointer ends it.
+ */
+var BTN_LEFT = 272;
+var POINTER_END_GAP_MS = 2000;
+/** @type {function(boolean): void} */
+var watchPointerFn = function () {};
+var lastPointerEnd = 0;
 
 /*
  * Screen savers are folders: one per saver, holding a saver.json, its QML and
@@ -107,11 +132,31 @@ var FOLDER_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 var MAX_SAVER_BYTES = 5 * 1024 * 1024;
 var MAX_SAVER_FILES = 200;
 // What a saver may ask Glasshouse to fill in, and the placeholder for each.
-var USES = { level: '__TVWEB_LEVEL__', stats: '__TVWEB_URL__', choice: '__TVWEB_CHOICE__' };
+// "ha" has one placeholder per entity it declares, so it carries no value here.
+// "video-busy" is the address of videoBusy's answer, for a saver that plays video.
+// "audio" is the address of the sound output's levels and beat (audiolevels.js).
+var USES = { level: '__TVWEB_LEVEL__', stats: '__TVWEB_URL__', audio: '__TVWEB_AUDIO__', choice: '__TVWEB_CHOICE__', videos: '__TVWEB_VIDEOS__', 'home-weather': '__TVWEB_HOME_WEATHER__', 'video-busy': '__TVWEB_VIDEO_BUSY__', ha: '', 'ha-list': '__TVWEB_HA_LIST__', 'ha-all': '__TVWEB_HA_ALL__', color: '__TVWEB_COLOR__', art: '__TVWEB_ART__', news: '__TVWEB_NEWS__' };
+var DEFAULT_SAVER_COLOR = 'white';
+var COLOR_PRESETS = [
+  { id: 'white', label: msg('srv.saver.color.white', 'White'), bright: '#ffffff', dim: '#a8aeb6' },
+  { id: 'blue', label: msg('srv.saver.color.blue', 'Blue'), bright: '#7ecaff', dim: '#4a8cb8' },
+  { id: 'green', label: msg('srv.saver.color.green', 'Green'), bright: '#8ce99a', dim: '#4e9960' },
+  { id: 'amber', label: msg('srv.saver.color.amber', 'Amber'), bright: '#ffd479', dim: '#b88635' },
+  { id: 'red', label: msg('srv.saver.color.red', 'Red'), bright: '#ff8a8a', dim: '#b35252' },
+  { id: 'purple', label: msg('srv.saver.color.purple', 'Purple'), bright: '#c5a3ff', dim: '#8265b8' }
+];
 // A choice's value goes into the QML as text: kept to what a name needs.
 var CHOICE_VALUE = /^[\w.=&-]{0,100}$/;
 var CHOICE_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 var MAX_CHOICES = 500;
+// A screen saver's own reads: a short name it puts in __TVWEB_HA_<name>__, and
+// the Home Assistant entity it is given. Both are checked before anything is
+// staged, because a placeholder left in a QML file draws as nothing.
+var HA_NAME = /^[a-z][a-z0-9_]{0,31}$/;
+var HA_ENTITY = /^[a-z0-9_]+\.[a-z0-9_]+$/;
+var MAX_HA_ENTITIES = 24;
+var MAX_HA_LIST_ENTITIES = 100;
+var NEEDS_HA_ERROR = msg('srv.saver.needsHaConnect', 'Connect to Home Assistant on the Home Assistant tab first.');
 /*
  * Homebrew Channel apps that ship a screen saver as one QML file, which they
  * bind-mount over LG's qml/main.qml themselves: Custom Screensaver, the two
@@ -124,6 +169,11 @@ var APPS_DIR = '/media/developer/apps/usr/palm/applications';
 var APP_PREFIX = 'app-';
 var APP_SAVER_FILES = ['assets/screensaver-main.qml', 'assets/screensaver.qml'];
 var MAX_APP_QML_BYTES = 512 * 1024;
+// An app's folder is the app's to fill, so the look through it for QML that
+// plays video stops after this many entries. Aerial's has 552, with its
+// node_modules, and a G5 lists those in 13 ms.
+var MAX_APP_ENTRIES_SEARCHED = 1000;
+var maxAppEntriesSearched = MAX_APP_ENTRIES_SEARCHED;
 var DEFAULT_ROOTS = [
   { dir: path.join(__dirname, '..', 'assets', 'screensavers'), builtin: true },
   { dir: USER_SAVERS_DIR, builtin: false },
@@ -131,6 +181,10 @@ var DEFAULT_ROOTS = [
 ];
 var saverRoots = DEFAULT_ROOTS;
 var catalogCache = null;  // { list: [entries, stock first], byId: {} }
+// The entities the screen saver on the TV declared, or null. /api/entity serves
+// these and no others, so a saver reads its own readings and nothing else.
+var stagedEntities = null;
+var stagedEntityLabels = null;
 // What qmlcheck found in each QML file, kept while the file is unchanged, as
 // the list is read each time the tab asks: path -> { stamp, wrong, src }.
 var qmlChecked = {};
@@ -179,6 +233,8 @@ function readSaver(root, name) {
   if (name_) e.label = say.define('saver.' + id + '.name', name_.en, name_);
   if (desc) e.description = say.define('saver.' + id + '.desc', desc.en, desc);
   e.version = typeof m.version === 'string' ? m.version : '';
+  e.runtime = m.runtime === undefined ? 'qml' : m.runtime;
+  if (e.runtime !== 'qml' && e.runtime !== 'web') return problem(msg('srv.saver.badRuntime', '{file}: runtime must be "qml" or "web".', { file: MANIFEST }));
   e.author = typeof m.author === 'string' ? m.author : '';
   e.license = typeof m.license === 'string' ? m.license : '';
   e.homepage = typeof m.homepage === 'string' ? m.homepage : '';
@@ -190,9 +246,9 @@ function readSaver(root, name) {
   if (!name_ || !desc || !e.version) {
     return problem(msg('srv.saver.missing', '{file} needs a name, a description and a version.', { file: MANIFEST }));
   }
-  e.main = m.main === undefined ? 'main.qml' : m.main;
-  if (typeof e.main !== 'string' || !/^[\w.-]+\.qml$/.test(e.main)) {
-    return problem(msg('srv.saver.badMain', '{file}: main must name a .qml file in the folder.', { file: MANIFEST }));
+  e.main = m.main === undefined ? (e.runtime === 'web' ? 'web/index.html' : 'main.qml') : m.main;
+  if (typeof e.main !== 'string' || (e.runtime === 'qml' ? !/^[\w.-]+\.qml$/.test(e.main) : e.main !== 'web/index.html')) {
+    return problem(msg('srv.saver.badMain', '{file}: main must name a .qml file, or web/index.html for a web saver.', { file: MANIFEST }));
   }
   var uses = m.uses === undefined ? [] : m.uses;
   if (!Array.isArray(uses)) return problem(msg('srv.saver.badUses', '{file}: uses must be a list.', { file: MANIFEST }));
@@ -206,6 +262,14 @@ function readSaver(root, name) {
   if (!root.builtin && uses.indexOf('stats') !== -1) {
     return problem(msg('srv.saver.noStats', 'It asks for the TV\'s readings, which only Glasshouse\'s own screen savers are given.'));
   }
+  // So does the address of Art's pictures.
+  if (!root.builtin && uses.indexOf('art') !== -1) {
+    return problem(msg('srv.saver.noArt', 'It asks for the picture frame\'s pictures, which only Glasshouse\'s own screen savers are given.'));
+  }
+  // And the addresses of the day's matches and of the headlines.
+  if (!root.builtin && uses.indexOf('news') !== -1) {
+    return problem(msg('srv.saver.noNews', 'It asks for the news headlines, which only Glasshouse\'s own screen savers are given.'));
+  }
   if (m.choices !== undefined) {
     var choices = readChoices(m.choices, id);
     if (typeof choices === 'string') return problem(choices);
@@ -213,6 +277,24 @@ function readSaver(root, name) {
   }
   if ((uses.indexOf('choice') !== -1) !== !!e.choices) {
     return problem(msg('srv.saver.choiceUses', '{file}: choices and "choice" in uses go together.', { file: MANIFEST }));
+  }
+  // A saver's own Home Assistant readings. It is given the address of each, and
+  // the server serves those addresses and no others while it is showing.
+  if (m.entities !== undefined) {
+    var ents = readEntities(m.entities);
+    if (typeof ents === 'string') return problem(ents);
+    e.entities = ents;
+  }
+  if ((uses.indexOf('ha') !== -1 || uses.indexOf('ha-all') !== -1) !== !!e.entities) {
+    return problem(msg('srv.saver.haUses', '{file}: entities and "ha" or "ha-all" in uses go together.', { file: MANIFEST }));
+  }
+  if (m.entityList !== undefined) {
+    var el = readEntityList(m.entityList);
+    if (typeof el === 'string') return problem(el);
+    e.entityList = el;
+  }
+  if ((uses.indexOf('ha-list') !== -1) !== !!e.entityList) {
+    return problem(msg('srv.saver.haListUses', '{file}: entityList and "ha-list" in uses go together.', { file: MANIFEST }));
   }
   if (Array.isArray(m.panels) && m.panels.length === 1 && (m.panels[0] === 'oled' || m.panels[0] === 'lcd')) e.panels = m.panels[0];
   var need = m.requires && typeof m.requires.webos === 'number' ? m.requires.webos : 0;
@@ -229,18 +311,30 @@ function readSaver(root, name) {
     if (files[j].rel === e.main) hasMain = true;
   }
   if (!hasMain) return problem(msg('srv.saver.noMain', '{main} is missing from its folder.', { main: e.main }));
+  if (e.uses.indexOf('videos') !== -1 && !homeWallpapers.videoSources().urls.length) {
+    return problem(msg('srv.saver.videoSources', 'Add video URLs in Home background settings before choosing this screen saver.'));
+  }
   if (files.length > MAX_SAVER_FILES || bytes > MAX_SAVER_BYTES) {
     return problem(msg('srv.saver.tooBig', 'Its folder is over the limit of {files} files and {mb} MB.',
                        { files: String(MAX_SAVER_FILES), mb: String(MAX_SAVER_BYTES / 1048576) }));
   }
-  // A placeholder it did not ask for would be left in, and the QML fail.
-  var qml;
-  try { qml = fs.readFileSync(path.join(dir, e.main), 'utf8'); }
+  // A placeholder it did not ask for would be left in the staged page.
+  var mainSource;
+  try { mainSource = fs.readFileSync(path.join(dir, e.main), 'utf8'); }
   catch (err3) { return problem(msg('srv.saver.unreadable', 'Its folder could not be read: {error}', { error: err3.message })); }
   for (var u in USES) {
-    if (qml.indexOf(USES[u]) !== -1 && uses.indexOf(u) === -1) {
+    if (USES[u] && mainSource.indexOf(USES[u]) !== -1 && uses.indexOf(u) === -1) {
       return problem(msg('srv.saver.undeclared', '{main} uses {placeholder} without "{use}" in uses.',
                          { main: e.main, placeholder: USES[u], use: u }));
+    }
+  }
+  // Its own reads: __TVWEB_HA_<name>__ for each entity it declares, and none
+  // other, since a name it did not declare would be left in and draw nothing.
+  var haPlaceholder = /__TVWEB_HA_([a-z0-9_]*)__/g;
+  var found;
+  while ((found = haPlaceholder.exec(mainSource)) !== null) {
+    if (!e.entities || !Object.prototype.hasOwnProperty.call(e.entities, found[1])) {
+      return problem(msg('srv.saver.undeclaredHa', '{main} uses {placeholder}, and saver.json does not name that entity under entities.', { main: e.main, placeholder: found[0] }));
     }
   }
   // A mistake that would leave it black, in any of its QML files. What one
@@ -293,6 +387,251 @@ function readChoices(c, saverId) {
   }
   if (!out.options.some(function (x) { return x.id === out.def; })) return bad;
   return out;
+}
+
+/*
+ * saver.json's entities: { daylight: 'sensor.sun_daylight', ... }, the
+ * Home Assistant readings a screen saver draws, each put in for
+ * __TVWEB_HA_<name>__ as the address to read it from. The map or the reason it
+ * cannot be read.
+ */
+function readEntities(list) {
+  var bad = msg('srv.saver.badEntities', '{file}: entities needs short names, each with a Home Assistant entity id such as sensor.outdoor_temperature, up to {max} of them.', { file: MANIFEST, max: String(MAX_HA_ENTITIES) });
+  if (!list || typeof list !== 'object' || isArray(list)) return bad;
+  var out = {}, count = 0;
+  for (var name in list) {
+    if (!Object.prototype.hasOwnProperty.call(list, name)) continue;
+    var id = list[name];
+    // A blank id is a slot the owner fills in on the Screensaver tab: no
+    // default is better than one most Home Assistant installs do not have.
+    if (!HA_NAME.test(name) || typeof id !== 'string' || (id !== '' && !HA_ENTITY.test(id))) return bad;
+    out[name] = id;
+    if (++count > MAX_HA_ENTITIES) return bad;
+  }
+  return count ? out : bad;
+}
+
+function isIntIn(v, lo, hi) {
+  return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= lo && v <= hi;
+}
+
+/*
+ * saver.json's entityList: { min: 2, max: 100 }, for a screen saver that steps
+ * through a configured list of Home Assistant entities via __TVWEB_HA_LIST__.
+ */
+function readEntityList(obj) {
+  var bad = msg('srv.saver.badEntityList', '{file}: entityList needs integer min (1 to {max}) and max (min to {max}).', { file: MANIFEST, max: String(MAX_HA_LIST_ENTITIES) });
+  if (!obj || typeof obj !== 'object' || isArray(obj)) return bad;
+  var min = obj.min === undefined ? 1 : obj.min;
+  var max = obj.max === undefined ? MAX_HA_LIST_ENTITIES : obj.max;
+  if (!isIntIn(min, 1, MAX_HA_LIST_ENTITIES) || !isIntIn(max, min, MAX_HA_LIST_ENTITIES)) return bad;
+  return { min: min, max: max };
+}
+
+function readStoredEntities() {
+  try {
+    if (fs.existsSync(SCREENSAVER_ENTITIES_FILE)) {
+      return JSON.parse(fs.readFileSync(SCREENSAVER_ENTITIES_FILE, 'utf8')) || {};
+    }
+  } catch (e) {}
+  return {};
+}
+
+function writeStoredEntities(all) {
+  try {
+    writeJsonAtomic(SCREENSAVER_ENTITIES_FILE, all);
+  } catch (e) {
+    console.warn('screensaver: could not save entity overrides: ' + e.message);
+  }
+}
+
+function parseStoredSlot(raw, defEntity) {
+  if (raw === undefined || raw === null) return { entity: defEntity, customLabel: '' };
+  if (typeof raw === 'string') {
+    var ent = (raw === '' || HA_ENTITY.test(raw)) ? raw : defEntity;
+    return { entity: ent, customLabel: '' };
+  }
+  if (typeof raw === 'object') {
+    var hasEnt = typeof raw.entity === 'string' && (raw.entity === '' || HA_ENTITY.test(raw.entity));
+    var lbl = typeof raw.label === 'string' ? raw.label.trim().slice(0, 64) : '';
+    return { entity: hasEnt ? raw.entity : defEntity, customLabel: lbl };
+  }
+  return { entity: defEntity, customLabel: '' };
+}
+
+function effectiveSaverEntitySpecs(e) {
+  if (!e || !e.entities) return null;
+  var stored = readStoredEntities();
+  var overrides = (stored && stored[e.id]) || {};
+  var out = {};
+  for (var k in e.entities) {
+    if (!Object.prototype.hasOwnProperty.call(e.entities, k)) continue;
+    out[k] = parseStoredSlot(Object.prototype.hasOwnProperty.call(overrides, k) ? overrides[k] : undefined, e.entities[k]);
+  }
+  return out;
+}
+
+function effectiveSaverEntities(e) {
+  return effectiveFromSpecs(effectiveSaverEntitySpecs(e));
+}
+
+function effectiveSaverEntityList(e) {
+  if (!e || !e.entityList) return null;
+  var stored = readStoredEntities();
+  var raw = stored && stored[e.id];
+  var arr = isArray(raw) ? raw : (raw && isArray(raw.items) ? raw.items : []);
+  var out = [];
+  for (var i = 0; i < arr.length && out.length < e.entityList.max; i++) {
+    var item = arr[i];
+    var ent = '', lbl = '';
+    if (typeof item === 'string') {
+      ent = item.trim();
+    } else if (item && typeof item === 'object') {
+      ent = typeof item.entity === 'string' ? item.entity.trim() : '';
+      lbl = typeof item.label === 'string' ? item.label.trim().slice(0, 64) : '';
+    }
+    if (!ent || !HA_ENTITY.test(ent)) continue;
+    out.push({ entity: ent, customLabel: lbl });
+  }
+  return out;
+}
+
+function saverUsesHa(e) {
+  return !!(e && e.uses && (e.uses.indexOf('ha') !== -1 || e.uses.indexOf('ha-list') !== -1 || e.uses.indexOf('ha-all') !== -1));
+}
+
+function saverMissingHa(e) {
+  return !!(haEntityModule && saverUsesHa(e) && !haEntityModule.configured());
+}
+
+function saverMinEntitiesError(e) {
+  if (!e || !e.entityList) return '';
+  var list = effectiveSaverEntityList(e) || [];
+  if (list.length < e.entityList.min) {
+    return msg('srv.saver.tooFewEntities',
+      'Add at least {min} Home Assistant entities to "{saver}" before starting it (OLED burn-in protection).',
+      { min: String(e.entityList.min), saver: e.label });
+  }
+  return '';
+}
+
+function setSaverEntities(saverId, newEntities, cb) {
+  cb = cb || function () {};
+  var saver = saverById(saverId);
+  if (!saver) return cb({ ok: false, error: 'unknown screen saver: ' + saverId });
+  if (!saver.entities && !saver.entityList) return cb({ ok: false, error: saverId + ' does not declare entities' });
+  if (!newEntities || typeof newEntities !== 'object') return cb({ ok: false, error: 'entities must be an object' });
+
+  if (saver.entityList) {
+    var listIn = isArray(newEntities) ? newEntities : (isArray(newEntities.items) ? newEntities.items : null);
+    if (!listIn) return cb({ ok: false, error: saverId + ' expects an entity list' });
+    if (listIn.length > saver.entityList.max) {
+      return cb({ ok: false, error: 'up to ' + saver.entityList.max + ' Home Assistant entities allowed' });
+    }
+    var nextList = [];
+    for (var li = 0; li < listIn.length; li++) {
+      var rawItem = listIn[li];
+      var iEnt = '', iLbl = '';
+      if (typeof rawItem === 'string') {
+        iEnt = rawItem.trim();
+      } else if (rawItem && typeof rawItem === 'object') {
+        iEnt = String(rawItem.entity || '').trim();
+        if (rawItem.label !== undefined) iLbl = String(rawItem.label || '').trim().slice(0, 64);
+      } else {
+        return cb({ ok: false, error: 'each entity entry must be a string or object' });
+      }
+      if (!iEnt || !HA_ENTITY.test(iEnt)) {
+        return cb({ ok: false, error: 'not a valid Home Assistant entity id: ' + iEnt });
+      }
+      nextList.push(iLbl ? { entity: iEnt, label: iLbl } : iEnt);
+    }
+    var storedList = readStoredEntities();
+    if (nextList.length) storedList[saverId] = nextList;
+    else delete storedList[saverId];
+    writeStoredEntities(storedList);
+    if (stagedScreensaver() === saverId) {
+      restageScreensaver();
+      restartScreensaverApp(function () {});
+    }
+    return cb({ ok: true });
+  }
+
+  var stored = readStoredEntities();
+  stored[saverId] = stored[saverId] || {};
+
+  // A slot the screen saver declares, whatever its default: Ambient's are blank,
+  // for the owner to fill in (#1446). One it does not declare is refused, rather
+  // than answered as saved.
+  for (var named in newEntities) {
+    if (Object.prototype.hasOwnProperty.call(newEntities, named) && !Object.prototype.hasOwnProperty.call(saver.entities, named)) {
+      return cb({ ok: false, error: saverId + ' has no entity slot named ' + named });
+    }
+  }
+
+  for (var k in newEntities) {
+    if (!Object.prototype.hasOwnProperty.call(newEntities, k)) continue;
+    var val = newEntities[k];
+    if (val === null) {
+      delete stored[saverId][k];
+      continue;
+    }
+    var def = saver.entities[k];
+    var cur = parseStoredSlot(stored[saverId][k], def);
+    var nextEnt = cur.entity;
+    var nextLbl = cur.customLabel;
+    var entExplicit = Object.prototype.hasOwnProperty.call(stored[saverId], k) && (
+      typeof stored[saverId][k] === 'string' ||
+      (stored[saverId][k] && typeof stored[saverId][k] === 'object' && stored[saverId][k].entity !== undefined)
+    );
+
+    if (typeof val === 'string') {
+      var trimmed = val.trim();
+      if (trimmed !== '' && !HA_ENTITY.test(trimmed)) {
+        return cb({ ok: false, error: 'not a valid Home Assistant entity id: ' + trimmed });
+      }
+      nextEnt = trimmed;
+      entExplicit = true;
+      if (trimmed === '') nextLbl = '';
+    } else if (val && typeof val === 'object') {
+      if (val.entity !== undefined) {
+        if (val.entity === null) {
+          nextEnt = def;
+          entExplicit = false;
+        } else {
+          var oe = String(val.entity || '').trim();
+          if (oe !== '' && !HA_ENTITY.test(oe)) {
+            return cb({ ok: false, error: 'not a valid Home Assistant entity id: ' + oe });
+          }
+          nextEnt = oe;
+          entExplicit = true;
+          if (oe === '') nextLbl = '';
+        }
+      }
+      if (val.label !== undefined) {
+        nextLbl = String(val.label || '').trim().slice(0, 64);
+      }
+    } else {
+      continue;
+    }
+
+    if (!entExplicit && !nextLbl) {
+      delete stored[saverId][k];
+    } else if (!nextLbl) {
+      stored[saverId][k] = nextEnt;
+    } else {
+      var rec = { label: nextLbl };
+      if (entExplicit) rec.entity = nextEnt;
+      stored[saverId][k] = rec;
+    }
+  }
+  if (Object.keys(stored[saverId]).length === 0) delete stored[saverId];
+  writeStoredEntities(stored);
+
+  if (stagedScreensaver() === saverId) {
+    restageScreensaver();
+    restartScreensaverApp(function () {});
+  }
+  cb({ ok: true });
 }
 
 // An installed app's screen saver as an entry, or null where the app has none.
@@ -366,18 +705,86 @@ function scanSavers() {
     });
     list = list.concat(found);
   }
-  catalogCache = { list: [STOCK].concat(list), byId: byId };
+  catalogCache = { list: [STOCK].concat(list), byId: byId, hasVideos: hasHomeVideos() };
   return catalogCache;
 }
 
+function hasHomeVideos() { return homeWallpapers.videoSources().urls.length > 0; }
+
 function savers() { return catalogCache || scanSavers(); }
+
+function invalidateCatalog() {
+  catalogCache = null;
+  qmlChecked = {};
+}
+
+// Validate a candidate folder outside saverRoots without mutating catalogCache.
+function validateFolder(dir, name) {
+  var savedCache = qmlChecked;
+  qmlChecked = {};
+  var e = readSaver({ dir: path.dirname(dir), builtin: false }, name);
+  qmlChecked = savedCache;
+  return { ok: !e.problem, saver: e, error: e.problem || null };
+}
 
 // The screen savers, LG's first, each { id, label, description, builtin, ... }.
 // Reads the folders again, so one just added on the TV is there.
 function catalog() { return scanSavers().list; }
 
+var BUILTIN_PREVIEW_DIR = path.join(__dirname, '..', 'assets', 'screensaver-previews');
+var PREVIEW_EXTS = [
+  { name: 'preview.jpg', mime: 'image/jpeg' },
+  { name: 'preview.jpeg', mime: 'image/jpeg' },
+  { name: 'preview.png', mime: 'image/png' },
+  { name: 'preview.webp', mime: 'image/webp' }
+];
+
+function findLocalPreview(dir) {
+  if (!dir) return null;
+  for (var i = 0; i < PREVIEW_EXTS.length; i++) {
+    var candidate = path.join(dir, PREVIEW_EXTS[i].name);
+    try {
+      var st = fs.lstatSync(candidate);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        return { file: candidate, mime: PREVIEW_EXTS[i].mime };
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+function previewFile(id) {
+  if (typeof id !== 'string' || !id) return null;
+  if (id === 'random' || id === 'stock') {
+    var special = path.join(BUILTIN_PREVIEW_DIR, id + '.jpg');
+    return fs.existsSync(special) ? { file: special, mime: 'image/jpeg' } : null;
+  }
+  var e = saverById(id);
+  if (!e) return null;
+  if (e.builtin) {
+    var builtinPath = path.join(BUILTIN_PREVIEW_DIR, e.id + '.jpg');
+    return fs.existsSync(builtinPath) ? { file: builtinPath, mime: 'image/jpeg' } : null;
+  }
+  return findLocalPreview(e.dir);
+}
+
+function previewUrlForEntry(e) {
+  if (!e || !e.id) return undefined;
+  if (e.builtin || e.id === 'stock' || e.id === 'random') {
+    return fs.existsSync(path.join(BUILTIN_PREVIEW_DIR, e.id + '.jpg'))
+      ? '/assets/screensaver-previews/' + e.id + '.jpg'
+      : undefined;
+  }
+  if (findLocalPreview(e.dir)) {
+    return '/api/screensaver/preview?id=' + encodeURIComponent(e.id);
+  }
+  return undefined;
+}
+
 function saverById(id) {
-  var byId = savers().byId;
+  // The Video saver is available, or not, with Home's playlist.
+  var cached = savers();
+  var byId = (cached.hasVideos === hasHomeVideos() ? cached : scanSavers()).byId;
   return Object.prototype.hasOwnProperty.call(byId, id) ? byId[id] : null;
 }
 
@@ -385,6 +792,8 @@ var webosVersion = null;  // as the TV reports it
 var lunaFn = null;
 var configObj = null;
 var hour12Fn = function () { return false; };
+/** @type {function(): string} */
+var qtLocaleFn = function () { return ''; };
 var injectKeyFn = null;
 var keyBackVal = null;
 // An app id's short id, an HDMI input's port key (hdmi3) under any app id.
@@ -399,13 +808,158 @@ var closeCallbacks = [];
 var watchKeysFn = function () {};
 /** @type {function(function(?{state: string, fullScreen: boolean}): void, boolean=): void} */
 var mediaStateFn = function (cb) { cb(null); };
+var homeVideoBackgroundFn = function () { return false; };
+
+/*
+ * Where LG's screen saver is Flutter (webOS 10 and later), screenmanager ends
+ * the screen saver when it sees full-screen video, on a G5 (webOS 11.2)
+ * within a second of the video starting, unless the app is in its "manual"
+ * mode. An Aerial screen saver's QML plays video and does not ask for it, as
+ * its own web page for these TVs does, at every start: its source has
+ * screenmanager keep the mode in memory until it restarts. So it is sent at
+ * every staging, which includes the server's start.
+ */
+var videoModeHeld = null;
+var videoModeGeneration = 0;
+// Whether the staged screen saver plays video, whatever screenmanager made of it.
+var stagedPlaysVideo = false;
+function setVideoMode(playsVideo) {
+  var mine = ++videoModeGeneration;
+  stagedPlaysVideo = !!playsVideo;
+  if (!lunaFn || !slowSwitch()) return;
+  var mode = playsVideo ? 'manual' : 'auto';
+  var tries = 0;
+  (function send() {
+    lunaFn('com.webos.service.screenmanager/setScreenSaverMode', { appId: SCREENSAVER_APP_ID, mode: mode }, function (r) {
+      if (mine !== videoModeGeneration) return;
+      if (r && r.returnValue) {
+        if (playsVideo && videoModeHeld !== mode) console.log('screensaver: plays video, so screenmanager is told not to end it for that');
+        videoModeHeld = mode;
+        return;
+      }
+      // "auto" is what screenmanager starts with, so only "manual" is worth trying again.
+      if (!playsVideo) return;
+      if (++tries < VIDEO_MODE_TRIES) return setTimeout(send, videoModeRetryMs);
+      console.log('screensaver: screenmanager did not take the manual mode (' + ((r && r.errorText) || 'no answer') +
+                  '), so it may end this screen saver when its video starts');
+    });
+  })();
+}
+
+// An app's QML files other than its main one, as paths in its folder. Not
+// node_modules, which holds a web page's or a service's libraries.
+function appQmlFiles(e) {
+  var out = [];
+  var seen = 0;
+  (function walk(rel) {
+    var entries;
+    try { entries = fs.readdirSync(path.join(e.dir, rel)); } catch (err) { return; }
+    for (var i = 0; i < entries.length && seen < maxAppEntriesSearched; i++) {
+      if (entries[i] === 'node_modules') continue;
+      var r = rel ? rel + '/' + entries[i] : entries[i];
+      var st;
+      try { st = fs.lstatSync(path.join(e.dir, r)); } catch (err2) { continue; }
+      seen++;
+      if (st.isDirectory()) walk(r);
+      else if (st.isFile() && /\.qml$/.test(r) && r !== e.main && st.size <= MAX_APP_QML_BYTES) out.push(r);
+    }
+  })('');
+  return out;
+}
+
+// Whether a screen saver's main QML, or another QML file in its folder,
+// imports QtMultimedia. An app's other files are read for this though they
+// are not staged: its QML loads them from the app's own folder. `files` is
+// the folder's listing for one that is not an app's.
+function saverPlaysVideo(e, mainSource, files) {
+  if (VIDEO_IMPORT.test(mainSource)) return true;
+  var others = e.fromApp ? appQmlFiles(e) : files.map(function (f) { return f.rel; }).filter(function (rel) {
+    return rel !== e.main && /\.qml$/.test(rel);
+  });
+  for (var i = 0; i < others.length; i++) {
+    try {
+      if (VIDEO_IMPORT.test(fs.readFileSync(path.join(e.dir, others[i]), 'utf8'))) return true;
+    } catch (err) {}
+  }
+  return false;
+}
 
 function clearStagedScreensaver() {
+  stagedEntities = null;
+  stagedEntityLabels = null;
   unlinkQuiet(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER));
   unlinkQuiet(path.join(SCREENSAVER_DIR, SCREENSAVER_LEVEL_MARKER));
   unlinkQuiet(path.join(SCREENSAVER_DIR, SCREENSAVER_CHOICE_MARKER));
   unlinkQuiet(path.join(SCREENSAVER_DIR, 'appinfo.json'));
   removeTree(path.join(SCREENSAVER_DIR, 'qml'));
+}
+
+function copyTree(src, dst) {
+  mkdirp(dst);
+  var entries = fs.readdirSync(src);
+  for (var i = 0; i < entries.length; i++) {
+    var s = path.join(src, entries[i]);
+    var d = path.join(dst, entries[i]);
+    var st = fs.lstatSync(s);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) copyTree(s, d);
+    else if (st.isFile()) fs.writeFileSync(d, fs.readFileSync(s));
+  }
+}
+
+/*
+ * Retired built-in savers (such as music-highway, now in the community
+ * catalog): an updater tarball or package install leaves the old folder behind
+ * under builtinDir and may still have it active on the TV or listed in Random.
+ * Preserve it in USER_SAVERS_DIR as user-music-highway when in use or in the
+ * Random pool, rewrite markers/pool, and remove the stale built-in copy.
+ */
+var RETIRED_BUILTINS = ['music-highway'];
+function migrateRetiredBuiltins() {
+  var builtinRoot = null, userRoot = null;
+  for (var r = 0; r < saverRoots.length; r++) {
+    if (saverRoots[r].builtin && !builtinRoot) builtinRoot = saverRoots[r].dir;
+    else if (!saverRoots[r].builtin && !saverRoots[r].apps && !userRoot) userRoot = saverRoots[r].dir;
+  }
+  if (!builtinRoot) return;
+  var curApp = readTrimmed(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER));
+  var curDir = readTrimmed(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER));
+  var rndCfg = readRandomConfig();
+  var rndPool = Array.isArray(rndCfg.pool) ? rndCfg.pool : [];
+  for (var i = 0; i < RETIRED_BUILTINS.length; i++) {
+    var name = RETIRED_BUILTINS[i];
+    var userId = USER_PREFIX + name;
+    var legacy = path.join(builtinRoot, name);
+    var hasLegacy = false;
+    try { hasLegacy = fs.existsSync(legacy); } catch (e) {}
+    var inPool = rndPool.indexOf(name) !== -1;
+    var inUse = curApp === name || curDir === name || inPool;
+    if (inUse && userRoot) {
+      var dst = path.join(userRoot, name);
+      if (hasLegacy && !fs.existsSync(dst)) {
+        try {
+          copyTree(legacy, dst);
+          console.log('screensaver: moved "' + name + '" to "' + dst + '" (' + userId + ')');
+        } catch (eCopy) {
+          console.error('screensaver: could not move ' + name + ': ' + eCopy.message);
+        }
+      }
+      if (fs.existsSync(dst)) {
+        if (curDir === name) {
+          try { fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER), userId); } catch (e1) {}
+        }
+        if (curApp === name) {
+          try { fs.writeFileSync(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER), userId); } catch (e2) {}
+        }
+        if (inPool) {
+          rndCfg.pool = rndPool.map(function (p) { return p === name ? userId : p; });
+          try { fs.writeFileSync(randomConfigFile, JSON.stringify(rndCfg, null, 2)); } catch (e3) {}
+        }
+      }
+    }
+    if (hasLegacy) removeTree(legacy);
+  }
+  catalogCache = null;
 }
 
 // A folder and everything in it, quietly: the staged copy of a saver.
@@ -420,6 +974,21 @@ function removeTree(dir) {
     else unlinkQuiet(p);
   }
   try { fs.rmdirSync(dir); } catch (e3) {}
+}
+
+// Whether the staged copy is bind-mounted over the app. The root in
+// mountinfo is the path inside its filesystem, the tail of SCREENSAVER_DIR
+// where /var or /var/lib is a mount of its own.
+function stagedCopyMounted() {
+  var lines;
+  try { lines = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n'); } catch (e) { return false; }
+  for (var i = 0; i < lines.length; i++) {
+    var parts = lines[i].split(' ');
+    if (parts.length < 5 || parts[4] !== SCREENSAVER_APP_DIR) continue;
+    var root = parts[3];
+    if (root.length > 1 && SCREENSAVER_DIR.slice(-root.length) === root) return true;
+  }
+  return false;
 }
 
 function unmountScreensaver(cb) {
@@ -441,7 +1010,10 @@ function init(opts) {
   opts = opts || {};
   lunaFn = opts.luna;
   configObj = opts.config;
+  haEntityModule = opts.haEntity || null;
   hour12Fn = opts.hour12 || function () { return false; };
+  qtLocaleFn = opts.qtLocale || function () { return ''; };
+  newsFeedsFn = opts.newsFeeds || null;
   webosVersion = opts.webosVersion || null;
   saverRoots = opts.saverRoots || DEFAULT_ROOTS;
   catalogCache = null;
@@ -449,17 +1021,32 @@ function init(opts) {
   keyBackVal = opts.KEY_BACK;
   if (opts.inputKey) inputKeyFn = opts.inputKey;
   watchKeysFn = opts.watchKeys || function () {};
+  watchPointerFn = opts.watchPointer || function () {};
+  lastPointerEnd = 0;
   mediaStateFn = opts.mediaState || function (cb) { cb(null); };
+  homeVideoBackgroundFn = opts.homeVideoBackground || function () { return false; };
   launchedDirectly = false;
   launchGeneration++;
   closeCallbacks = [];
+  stopFrontWatch();
+  frontPollMs = opts.frontPollMs !== undefined ? opts.frontPollMs : FRONT_POLL_MS;
   randomConfigFile = (opts && opts.randomConfigFile) ? opts.randomConfigFile : RANDOM_CONFIG_FILE;
   wasInScreenSaver = false;
+  saverStartedAt = 0;
+  saverInputAt = 0;
+  stagedPlaysVideo = false;
+  watchingVideoSaver = false;
+  if (opts.videoModeRetryMs !== undefined) videoModeRetryMs = opts.videoModeRetryMs;
+  maxAppEntriesSearched = opts.maxAppEntriesSearched !== undefined ? opts.maxAppEntriesSearched : MAX_APP_ENTRIES_SEARCHED;
+  videoModeHeld = null;
+  videoModeGeneration++;
 
   // Auto-heal: If the screensaver is currently stock (no active bind-mount on SCREENSAVER_APP_DIR),
   // but an orphaned marker remains in SCREENSAVER_DIR, remove it so the boot hook does not
-  // re-mount a stale screensaver on the next cold reboot.
-  if (screensaverMode() === 'stock') {
+  // re-mount a stale screensaver on the next cold reboot. Never while the staged copy is
+  // mounted: clearing it would empty the app, and an app's saver can read as gone only
+  // because the staged copy is mounted over its folder too, by propagation (#1378).
+  if (!stagedCopyMounted() && screensaverMode() === 'stock') {
     clearStagedScreensaver();
     rememberStockType();
   }
@@ -573,7 +1160,7 @@ function screensaverMode() {
 
 function defaultRandomPool() {
   return catalog().filter(function (e) {
-    return e.id !== 'stock' && e.id !== 'random' && !e.problem && (!heldBack() || e.builtin);
+    return e.id !== 'stock' && e.id !== 'random' && !e.problem && !saverMissingHa(e) && !saverMinEntitiesError(e) && (!heldBack() || e.builtin);
   }).map(function (e) {
     return e.id;
   });
@@ -655,7 +1242,15 @@ function advanceRandomSaver() {
   var curStaged = stagedScreensaver();
   var nextSaver = pickNextRandomSaver(curStaged);
   if (!nextSaver || nextSaver.problem) return;
+  // Runtime changes must go through switchTo(), which closes a saver that
+  // might still be on screen before changing the system app manifest.
+  if (stagedRunner() !== (nextSaver.runtime === 'web' ? 'web' : 'qml')) {
+    return switchTo(nextSaver, 'random', screensaverBrightness(), screensaverChoice(nextSaver), function (r) {
+      if (!r.ok) console.error('screensaver: could not switch random saver: ' + (r.error || 'unknown error'));
+    });
+  }
   try {
+    stageScreensaverAppinfo(nextSaver);
     stageSaverFiles(nextSaver, screensaverBrightness(), screensaverChoice(nextSaver));
     fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER), nextSaver.id);
     try { fs.writeFileSync(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER), nextSaver.id); } catch (errApp) {}
@@ -665,15 +1260,81 @@ function advanceRandomSaver() {
   }
 }
 
+function stagedRunner() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(SCREENSAVER_APP_DIR, 'appinfo.json'), 'utf8')).type;
+  } catch (e) {
+    return null;
+  }
+}
+
+/*
+ * A G3 (webOS 10.3) ended a screen saver that tvpower started as soon as its
+ * video began, "manual" mode or not: tvpower went from Screen Saver back to
+ * Active 2.4 to 2.6 s after the start, at the moment the Video screen saver's
+ * first clip reached the decoder, from Home and from the Homebrew Channel
+ * alike. One launched directly, with tvpower left Active, plays on. So a
+ * screen saver that plays video and ends this soon, with no key or pointer
+ * since it started, is launched again that way. The remote's keys are watched
+ * while it shows, to tell the two apart.
+ */
+var VIDEO_SAVER_CUT_MS = 6000;
+var saverStartedAt = 0;
+var saverInputAt = 0;
+// Whether the screen saver showing is one of these, decided as it starts.
+var watchingVideoSaver = false;
+/*
+ * Read from the files in place rather than kept from staging: at the
+ * server's start the Video screen saver is staged before Home's playlist is
+ * read, and is passed over then as having no videos.
+ */
+function stagedSaverPlaysVideo() {
+  if (stagedPlaysVideo) return true;
+  var m = readTrimmed(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER));
+  var e = m && m !== 'stock' ? saverById(m) : null;
+  return !!(e && e.runtime === 'web');
+}
+function videoSaverCut(now) {
+  return watchingVideoSaver && !launchedDirectly && saverStartedAt > 0 &&
+    now - saverStartedAt < VIDEO_SAVER_CUT_MS && saverInputAt < saverStartedAt;
+}
+
 function onPowerChange(rawState) {
   var raw = (rawState && typeof rawState === 'object') ? (rawState.raw || rawState.state || rawState) : rawState;
   var isSS = power.isScreenSaver(power.mapState(raw));
+  var now = Date.now();
   if (wasInScreenSaver && !isSS) {
-    if (isRandomEnabled()) {
+    var cut = videoSaverCut(now);
+    saverStartedAt = 0;
+    if (watchingVideoSaver && !launchedDirectly) watchKeysFn(false);
+    watchingVideoSaver = false;
+    if (cut) {
+      console.log('screensaver: the TV ended it as its video started, with no key pressed; launching it again directly');
+      launchScreensaverApp(function () {});
+    } else if (isRandomEnabled()) {
       advanceRandomSaver();
     }
   }
+  if (isSS && !wasInScreenSaver) {
+    saverStartedAt = now;
+    watchingVideoSaver = slowSwitch() && !launchedDirectly && stagedSaverPlaysVideo();
+    if (watchingVideoSaver) watchKeysFn(true);
+  }
+  if (isSS !== wasInScreenSaver) watchPointerFn(isSS && stagedScreensaver() !== 'stock');
   wasInScreenSaver = isSS;
+}
+
+// The pointer moved or clicked: one of these screen savers showing ends.
+function pointerUsed() {
+  saverInputAt = Date.now();
+  if (!lunaFn) return;
+  if (launchedDirectly) return keyPressed();
+  if (!wasInScreenSaver || stagedScreensaver() === 'stock') return;
+  var now = Date.now();
+  if (now - lastPointerEnd < POINTER_END_GAP_MS) return;
+  lastPointerEnd = now;
+  console.log('screensaver: the pointer ends the screen saver');
+  lunaFn('com.webos.service.tvpower/power/turnOnScreen', {}, function () {});
 }
 
 function detectExternal() {
@@ -719,6 +1380,64 @@ function detectExternal() {
   return { active: active, hook: hook };
 }
 
+function screensaverColorOptions() {
+  return COLOR_PRESETS.map(function (c) { return { id: c.id, label: c.label, hex: c.bright }; });
+}
+
+function findColorPreset(id) {
+  for (var i = 0; i < COLOR_PRESETS.length; i++) {
+    if (COLOR_PRESETS[i].id === id) return COLOR_PRESETS[i];
+  }
+  return COLOR_PRESETS[0];
+}
+
+function readStoredColors() {
+  try {
+    if (fs.existsSync(SCREENSAVER_COLORS_FILE)) {
+      return JSON.parse(fs.readFileSync(SCREENSAVER_COLORS_FILE, 'utf8')) || {};
+    }
+  } catch (e) {}
+  return {};
+}
+
+function writeStoredColors(all) {
+  try {
+    writeJsonAtomic(SCREENSAVER_COLORS_FILE, all);
+  } catch (e) {
+    console.warn('screensaver: could not save color preference: ' + e.message);
+  }
+}
+
+function screensaverColor(e) {
+  if (!e || !e.uses || e.uses.indexOf('color') === -1) return undefined;
+  var stored = readStoredColors();
+  var raw = stored && stored[e.id];
+  return findColorPreset(raw).id;
+}
+
+function setSaverColor(saverId, colorId, cb) {
+  cb = cb || function () {};
+  var saver = saverById(saverId);
+  if (!saver) return cb({ ok: false, error: 'unknown screen saver: ' + saverId });
+  if (!saver.uses || saver.uses.indexOf('color') === -1) {
+    return cb({ ok: false, error: saverId + ' does not support color customization' });
+  }
+  var preset = null;
+  for (var i = 0; i < COLOR_PRESETS.length; i++) {
+    if (COLOR_PRESETS[i].id === colorId) { preset = COLOR_PRESETS[i]; break; }
+  }
+  if (!preset) return cb({ ok: false, error: 'unknown color: ' + colorId });
+  var stored = readStoredColors();
+  if (preset.id === DEFAULT_SAVER_COLOR) delete stored[saverId];
+  else stored[saverId] = preset.id;
+  writeStoredColors(stored);
+  if (stagedScreensaver() === saverId) {
+    restageScreensaver();
+    restartScreensaverApp(function () {});
+  }
+  cb({ ok: true, color: preset.id });
+}
+
 function screensaverList() {
   var cur = screensaverMode();
   var staged = isRandomEnabled() ? stagedScreensaver() : undefined;
@@ -726,19 +1445,26 @@ function screensaverList() {
   var all = catalog();
   for (var i = 0; i < all.length; i++) {
     var e = all[i];
+    var specs = e.entities ? effectiveSaverEntitySpecs(e) : null;
+    var listItems = e.entityList ? effectiveSaverEntityList(e) : null;
+    var needsHa = saverMissingHa(e);
+    var hasColor = e.uses && e.uses.indexOf('color') !== -1;
+    var prev = previewUrlForEntry(e);
     out.push({
       id: e.id,
       label: e.label,
       description: e.description,
+      preview: prev,
       active: e.id === cur,
-      available: e.id === 'stock' || (!heldBack() && !e.problem),
+      available: e.id === 'stock' || (!heldBack() && !e.problem && !needsHa),
+      needsHa: needsHa || undefined,
       builtin: e.builtin,
       author: e.author || undefined,
       license: e.license || undefined,
       version: e.version || undefined,
       panels: e.panels,
-      // Why it cannot be picked, where something is wrong with its folder.
-      note: e.problem,
+      // Why it cannot be picked, where something is wrong with its folder or HA API.
+      note: e.problem || (needsHa ? NEEDS_HA_ERROR : undefined),
       // What one added on the TV does past the screen: the network, sound.
       cautions: e.cautions && e.cautions.length ? e.cautions : undefined,
       // The app it comes from, where it is an installed app's.
@@ -747,13 +1473,42 @@ function screensaverList() {
       choices: e.choices ? e.choices.options.map(function (o) { return { id: o.id, label: o.label, group: o.group }; }) : undefined,
       choice: e.choices ? (e.id === cur ? screensaverChoice(e) : e.choices.def) : undefined,
       // What the dropdown is called, where the screen saver names it.
-      choicesLabel: e.choices ? e.choices.label : undefined
+      choicesLabel: e.choices ? e.choices.label : undefined,
+      // Optional value color selection for savers declaring "color" in uses.
+      color: hasColor ? screensaverColor(e) : undefined,
+      colors: hasColor ? screensaverColorOptions() : undefined,
+      // The feeds a saver showing the news reads, shared with Home's strip.
+      newsFeeds: e.uses && e.uses.indexOf('news') !== -1 ? (newsFeedsFn ? newsFeedsFn() : []) : undefined,
+      // The Video saver's clock, weather and captions, kept with Home's playlist.
+      videoStyle: e.id === 'video' ? homeWallpapers.videoSources().style : undefined,
+      art: e.id === 'art' ? art.status() : undefined,
+      // Home Assistant entities declared by the saver, with effective overrides.
+      entities: e.entities ? Object.keys(e.entities).map(function (k) {
+        var lbl = k.replace(/_/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+        var spec = specs && specs[k];
+        return {
+          id: k,
+          label: lbl,
+          entity: spec ? spec.entity : e.entities[k],
+          customLabel: spec ? spec.customLabel : '',
+          def: e.entities[k]
+        };
+      }) : undefined,
+      // Ordered list of Home Assistant entities configured for a cycling saver.
+      entityList: e.entityList ? {
+        min: e.entityList.min,
+        max: e.entityList.max,
+        items: (listItems || []).map(function (it) {
+          return { entity: it.entity, label: it.customLabel };
+        })
+      } : undefined
     });
     if (e.id === 'stock') {
       out.push({
         id: 'random',
         label: msg('srv.saver.random', 'Random'),
         description: msg('srv.saver.random.desc', 'Picks a different screen saver each time the screen saver appears.'),
+        preview: previewUrlForEntry(RANDOM),
         active: cur === 'random',
         available: !heldBack(),
         builtin: true
@@ -770,6 +1525,7 @@ function screensaverList() {
     },
     level: screensaverLevel(), brightness: screensaverBrightness(),
     choice: screensaverChoice(saverById(cur === 'random' ? staged : cur)),
+    haConfigured: haEntityModule ? haEntityModule.configured() : false,
     modes: out,
     writable: !!(configObj && configObj.allowControl),
     slowSwitch: slowSwitch(),
@@ -789,14 +1545,16 @@ function screensaverList() {
   return res;
 }
 
-function stageScreensaverAppinfo() {
+function stageScreensaverAppinfo(e) {
   var stock = fs.readFileSync(path.join(SCREENSAVER_APP_DIR, 'appinfo.json'), 'utf8');
-  rememberStockType(stock);
+  // With a saver mounted, the app's manifest is the staged copy, not LG's,
+  // whose type must not be overwritten with ours.
+  if (!stagedCopyMounted()) rememberStockType(stock);
   var out = stock;
   try {
     var info = JSON.parse(stock);
-    info.type = 'qml';
-    info.main = 'qml/main.qml';
+    info.type = e && e.runtime === 'web' ? 'web' : 'qml';
+    info.main = e && e.runtime === 'web' ? 'web/index.html' : 'qml/main.qml';
     out = JSON.stringify(info, null, 2);
   } catch (e) {
     console.error('screensaver: stock appinfo.json did not parse, staging it unchanged: ' + e.message);
@@ -862,19 +1620,110 @@ function stageSaverFiles(e, level, choice) {
   if (e.choices) choice = pickChoice(e, choice);
   var qmlDir = path.join(SCREENSAVER_DIR, 'qml');
   removeTree(qmlDir);
-  mkdirp(qmlDir);
+  removeTree(path.join(SCREENSAVER_DIR, 'web'));
+  var targetDir = e.runtime === 'web' ? SCREENSAVER_DIR : qmlDir;
+  mkdirp(targetDir);
   // An app's screen saver loads the rest from its own folder.
   var files = e.fromApp ? [] : saverFiles(e.dir);
+  var mainSource = fs.readFileSync(path.join(e.dir, e.main), 'utf8');
   for (var i = 0; i < files.length; i++) {
     var rel = files[i].rel;
     if (rel === MANIFEST || rel === e.main) continue;
-    mkdirp(path.dirname(path.join(qmlDir, rel)));
-    fs.writeFileSync(path.join(qmlDir, rel), fs.readFileSync(path.join(e.dir, rel)));
+    // A Web saver is staged at the app's root, beside its manifest and marker:
+    // only its web folder goes there.
+    if (e.runtime === 'web' && rel.indexOf('web/') !== 0) continue;
+    mkdirp(path.dirname(path.join(targetDir, rel)));
+    fs.writeFileSync(path.join(targetDir, rel), fs.readFileSync(path.join(e.dir, rel)));
   }
-  fs.writeFileSync(path.join(qmlDir, 'main.qml'), fillSaverQml(e, fs.readFileSync(path.join(e.dir, e.main), 'utf8'), level, choice));
+  // The Video saver uses the same faces and playlist order as Home. Stage
+  // them inside its Web app: webOS may refuse file:// loads from outside the
+  // mounted app.
+  if (e.id === 'video' && e.runtime === 'web') {
+    mkdirp(path.join(SCREENSAVER_DIR, 'web'));
+    fs.writeFileSync(path.join(SCREENSAVER_DIR, 'web', 'video-order.js'), fs.readFileSync(path.join(__dirname, '..', 'assets', 'video-order.js')));
+    var fontNames = ['Outfit-Light.ttf', 'Outfit-Regular.ttf', 'Manrope-Regular.ttf', 'Manrope-SemiBold.ttf'];
+    var sourceFonts = path.join(__dirname, '..', 'assets', 'fonts');
+    var stagedFonts = path.join(SCREENSAVER_DIR, 'web', 'fonts');
+    mkdirp(stagedFonts);
+    for (var f = 0; f < fontNames.length; f++) {
+      fs.writeFileSync(path.join(stagedFonts, fontNames[f]), fs.readFileSync(path.join(sourceFonts, fontNames[f])));
+    }
+  }
+  var specs = effectiveSaverEntitySpecs(e);
+  var effEnts = effectiveFromSpecs(specs);
+  var entityList = effectiveSaverEntityList(e);
+  if (e.runtime === 'web') {
+    var webMain = path.join(SCREENSAVER_DIR, e.main);
+    mkdirp(path.dirname(webMain));
+    fs.writeFileSync(webMain, fillSaverWeb(e, mainSource, level));
+  }
+  else fs.writeFileSync(path.join(qmlDir, 'main.qml'), fillSaverQml(e, mainSource, level, choice, effEnts, entityList));
+  // The web screen saver plays video, as a QML one importing QtMultimedia does.
+  setVideoMode(e.runtime === 'web' || saverPlaysVideo(e, mainSource, files));
   fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_LEVEL_MARKER), String(level));
+  stagedEntities = mergeActiveEntities(activeSaverEntities(effEnts), entityList);
+  stagedEntityLabels = mergeActiveLabels(activeSaverLabels(specs), entityList);
   if (e.choices) fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_CHOICE_MARKER), choice);
   else unlinkQuiet(path.join(SCREENSAVER_DIR, SCREENSAVER_CHOICE_MARKER));
+}
+
+function mergeActiveEntities(base, entityList) {
+  var out = base;
+  if (entityList && entityList.length) {
+    if (!out) out = {};
+    for (var i = 0; i < entityList.length; i++) {
+      if (entityList[i].entity) out['list_' + i] = entityList[i].entity;
+    }
+  }
+  return out;
+}
+
+function mergeActiveLabels(base, entityList) {
+  var out = base;
+  if (entityList && entityList.length) {
+    for (var i = 0; i < entityList.length; i++) {
+      if (entityList[i].entity && entityList[i].customLabel) {
+        if (!out) out = {};
+        out[entityList[i].entity] = entityList[i].customLabel;
+      }
+    }
+  }
+  return out;
+}
+
+function effectiveFromSpecs(specs) {
+  if (!specs) return null;
+  var out = {};
+  for (var k in specs) {
+    if (Object.prototype.hasOwnProperty.call(specs, k)) out[k] = specs[k].entity;
+  }
+  return out;
+}
+
+function activeSaverEntities(effEnts) {
+  if (!effEnts) return null;
+  var out = null;
+  for (var k in effEnts) {
+    if (Object.prototype.hasOwnProperty.call(effEnts, k) && effEnts[k]) {
+      if (!out) out = {};
+      out[k] = effEnts[k];
+    }
+  }
+  return out;
+}
+
+function activeSaverLabels(specs) {
+  if (!specs) return null;
+  var out = null;
+  for (var k in specs) {
+    if (!Object.prototype.hasOwnProperty.call(specs, k)) continue;
+    var s = specs[k];
+    if (s.entity && s.customLabel) {
+      if (!out) out = {};
+      out[s.entity] = s.customLabel;
+    }
+  }
+  return out;
 }
 
 /*
@@ -890,20 +1739,103 @@ function withLayer(qml, opacity) {
     qml.slice(end);
 }
 
-function fillSaverQml(e, qml, level, choice) {
+function fillSaverWeb(e, html, level) {
+  var port = (configObj && configObj.port) || 8080;
+  var token = configObj && configObj.token;
+  var videos = JSON.stringify(homeWallpapers.videoSources()).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  var weather = 'http://127.0.0.1:' + port + '/api/home/weather' + (token ? '?k=' + encodeURIComponent(token) : '');
+  var busy = 'http://127.0.0.1:' + port + '/api/screensaver/video-busy' + (token ? '?k=' + encodeURIComponent(token) : '');
+  html = html.replace(/__TVWEB_VIDEOS__/g, function () { return videos; });
+  html = html.replace(/__TVWEB_HOME_WEATHER__/g, function () { return weather; });
+  html = html.replace(/__TVWEB_VIDEO_BUSY__/g, function () { return busy; });
+  html = html.replace(/__TVWEB_LAYER_OPACITY__/g, String(layerOpacity(e, level)));
+  // The saver has no page to translate it, so its messages go in the TV's menu language.
+  var locale = qtLocaleFn();
+  var text = JSON.stringify({
+    noVideos: say.forLocale(msg('srv.saver.video.none', 'No videos are configured.'), locale),
+    playFailed: say.forLocale(msg('srv.saver.video.playFailed', 'Video playback failed: {error}'), locale),
+    loadFailed: say.forLocale(msg('srv.saver.video.loadFailed', 'The browser could not load this video (media error {code}).'), locale)
+  }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  html = html.replace(/__TVWEB_TEXT__/g, function () { return text; });
+  return html;
+}
+
+function fillSaverQml(e, qml, level, choice, effEnts, entityList) {
   var port = (configObj && configObj.port) || 8080;
   var token = configObj && configObj.token;
   if (e.uses.indexOf('stats') !== -1) {
     qml = qml.replace(/__TVWEB_URL__/g,
       'http://127.0.0.1:' + port + '/api/stats' + (token ? '?k=' + encodeURIComponent(token) : ''));
   }
+  if (e.uses.indexOf('audio') !== -1) {
+    // Only built-in savers receive the dashboard token; local requests from
+    // the TV app are authorised by loopback without it.
+    qml = qml.replace(/__TVWEB_AUDIO__/g,
+      'http://127.0.0.1:' + port + '/api/audio/levels' + (e.builtin && token ? '?k=' + encodeURIComponent(token) : ''));
+  }
+  effEnts = effEnts || effectiveSaverEntities(e);
+  // One address per declared entity, carrying the token like any other read.
+  if (effEnts) {
+    for (var name in effEnts) {
+      if (!Object.prototype.hasOwnProperty.call(effEnts, name)) continue;
+      var replacement = effEnts[name]
+        ? 'http://127.0.0.1:' + port + '/api/entity/' + effEnts[name] + (token ? '?k=' + encodeURIComponent(token) : '')
+        : '';
+      qml = qml.replace(new RegExp('__TVWEB_HA_' + name + '__', 'g'), function () { return replacement; });
+    }
+  }
+  if (e.uses.indexOf('ha-all') !== -1) {
+    qml = qml.replace(/__TVWEB_HA_ALL__/g, function () {
+      return 'http://127.0.0.1:' + port + '/api/homeassistant' +
+        (token ? '?k=' + encodeURIComponent(token) : '');
+    });
+  }
+  if (e.uses.indexOf('ha-list') !== -1) {
+    entityList = entityList || effectiveSaverEntityList(e) || [];
+    var payload = [];
+    for (var li = 0; li < entityList.length; li++) {
+      var item = entityList[li];
+      payload.push({
+        entity: item.entity,
+        label: item.customLabel || '',
+        url: 'http://127.0.0.1:' + port + '/api/entity/' + item.entity + (token ? '?k=' + encodeURIComponent(token) : '')
+      });
+    }
+    var listJson = JSON.stringify(payload).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    qml = qml.replace(/__TVWEB_HA_LIST__/g, function () { return listJson; });
+  }
   if (e.uses.indexOf('level') !== -1) qml = qml.replace(/__TVWEB_LEVEL__/g, String(tunedLevel(level)));
+  // The headlines from the feeds on the Home tab.
+  if (e.uses.indexOf('news') !== -1) {
+    var newsUrl = 'http://127.0.0.1:' + port + '/api/news' + (token ? '?k=' + encodeURIComponent(token) : '');
+    qml = qml.replace(/__TVWEB_NEWS__/g, function () { return newsUrl; });
+  }
+  // Art's next picture, asked for each time; the address carries the token.
+  if (e.uses.indexOf('art') !== -1) {
+    var artUrl = 'http://127.0.0.1:' + port + '/api/art/next' + (token ? '?k=' + encodeURIComponent(token) : '');
+    qml = qml.replace(/__TVWEB_ART__/g, function () { return artUrl; });
+  }
+  if (e.uses.indexOf('videos') !== -1) {
+    var videoJson = JSON.stringify(homeWallpapers.videoSources()).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    qml = qml.replace(/__TVWEB_VIDEOS__/g, function () { return videoJson; });
+  }
+  if (e.uses.indexOf('home-weather') !== -1) {
+    var weatherUrl = 'http://127.0.0.1:' + port + '/api/home/weather' + (token ? '?k=' + encodeURIComponent(token) : '');
+    qml = qml.replace(/__TVWEB_HOME_WEATHER__/g, function () { return weatherUrl; });
+  }
+  if (e.uses.indexOf('color') !== -1) {
+    var preset = findColorPreset(screensaverColor(e));
+    var hex = tunedLevel(level) ? preset.bright : preset.dim;
+    qml = qml.replace(/__TVWEB_COLOR__/g, function () { return hex; });
+  }
   if (e.choices) {
     var value = e.choices.options.filter(function (o) { return o.id === choice; })[0].value;
     qml = qml.replace(/__TVWEB_CHOICE__/g, value);
   }
   // The hour cycle the clock screen savers draw: the TV's own (lib/clock).
   qml = qml.replace(/__TVWEB_CLOCK12__/g, hour12Fn() ? 'true' : 'false');
+  // The TV's menu language, for dates: the saver app's own locale is en_US (lib/clock).
+  qml = qml.replace(/__TVWEB_LOCALE__/g, qtLocaleFn());
   if (!e.fromApp) qml = withLayer(qml, layerOpacity(e, level));
   return qml;
 }
@@ -927,8 +1859,13 @@ function setScreensaver(mode, level, cb, choice) {
     if (!nextSaver || nextSaver.problem) {
       nextSaver = pickNextRandomSaver() || saverById('starfield') || catalog()[1];
     }
+    if (stagedScreensaver() !== 'stock' &&
+        stagedRunner() !== (nextSaver.runtime === 'web' ? 'web' : 'qml')) {
+      return switchTo(nextSaver, 'random', level, choice, cb);
+    }
     if (stagedScreensaver() !== 'stock') {
       try {
+        stageScreensaverAppinfo(nextSaver);
         stageSaverFiles(nextSaver, level, screensaverChoice(nextSaver));
         fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER), nextSaver.id);
         try { fs.writeFileSync(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER), nextSaver.id); } catch (errApp) {}
@@ -949,9 +1886,13 @@ function setScreensaver(mode, level, cb, choice) {
   saveRandomConfig({ enabled: false });
   // Read again, so a saver just added on the TV can be picked.
   if (mode !== 'stock') scanSavers();
+  if (RETIRED_BUILTINS.indexOf(mode) !== -1 && !saverById(mode) && saverById(USER_PREFIX + mode)) {
+    mode = USER_PREFIX + mode;
+  }
   var saver = mode === 'stock' ? STOCK : saverById(mode);
   if (!saver) return cb({ ok: false, error: 'unknown screen saver: ' + mode });
   if (saver.problem) return cb({ ok: false, error: saver.problem });
+  if (saverMissingHa(saver) && mode !== screensaverMode()) return cb({ ok: false, error: NEEDS_HA_ERROR });
   if (switching()) return cb({ ok: false, error: SWITCHING_ERROR });
   if (mode !== 'stock' && heldBack()) return cb({ ok: false, error: HELD_ERROR });
   level = brightnessOf(level);
@@ -1026,6 +1967,7 @@ function swapScreensaver(saver, mode, level, choice, cb) {
   unmountScreensaver(function () {
     if (mode === 'stock') {
       clearStagedScreensaver();
+      setVideoMode(false);
       return settleScreensaverApp(function (notTaken) {
         cb({ ok: !notTaken && screensaverMode() === 'stock', current: screensaverMode(), level: screensaverLevel(), brightness: screensaverBrightness(),
              switching: switching(), error: notTaken ? STOCK_LATER_ERROR : undefined });
@@ -1034,7 +1976,7 @@ function swapScreensaver(saver, mode, level, choice, cb) {
 
     try {
       mkdirp(path.join(SCREENSAVER_DIR, 'qml'));
-      stageScreensaverAppinfo();
+      stageScreensaverAppinfo(saver);
       stageSaverFiles(saver, level, choice);
       fs.writeFileSync(path.join(SCREENSAVER_DIR, SCREENSAVER_MARKER), saver.id);
     } catch (e) {
@@ -1047,6 +1989,7 @@ function swapScreensaver(saver, mode, level, choice, cb) {
           // sam still runs LG's: put LG's files back under it, so they agree.
           return unmountScreensaver(function () {
             clearStagedScreensaver();
+            setVideoMode(false);
             cb({ ok: false, current: screensaverMode(), level: screensaverLevel(), brightness: screensaverBrightness(), switching: switching(), error: NOT_TAKEN_ERROR });
           });
         }
@@ -1065,30 +2008,55 @@ function swapScreensaver(saver, mode, level, choice, cb) {
 /*
  * An installed app's screen saver in use whose app has gone, or no longer has
  * it: LG's back, as the staged copy may need files that went with the app.
+ * The same for the Video saver once Home's playlist is emptied, whose staged
+ * page would go on playing the old one (in random mode, the next saver).
  */
-function appSaverGone() {
+function appSaverGone(playlistChanged) {
   var m = readTrimmed(path.join(SCREENSAVER_APP_DIR, SCREENSAVER_MARKER));
-  if (!m || m.indexOf(APP_PREFIX) !== 0 || saverById(m)) return;
-  console.log('screensaver: "' + m + '" is no longer installed; putting LG\'s back');
+  var e = m ? saverById(m) : null;
+  // Only on a change saved from Home: at start, the playlist may not be read yet.
+  var emptied = !!(playlistChanged && e && e.problem && e.uses.indexOf('videos') !== -1);
+  if (emptied && isRandomEnabled()) return advanceRandomSaver();
+  if (!emptied && (!m || m.indexOf(APP_PREFIX) !== 0 || e)) return;
+  console.log('screensaver: "' + m + '" ' + (emptied ? 'has no videos' : 'is no longer installed') + '; putting LG\'s back');
   setScreensaver('stock', 'dim', function (r) {
     if (!r.ok) console.error('screensaver: could not put LG\'s back: ' + (r.error || 'unknown error'));
   });
 }
 
 // At start, when the clock's format changes, and after an app is removed.
-function restageScreensaver() {
+// playlistChanged: Home's video playlist was just saved.
+function restageScreensaver(playlistChanged) {
+  migrateRetiredBuiltins();
   // Read again, as an app with a screen saver may have been removed.
   scanSavers();
   var mode = screensaverMode();
-  if (mode === 'stock') return appSaverGone();
+  if (mode === 'stock') { stagedEntities = null; stagedEntityLabels = null; return appSaverGone(playlistChanged === true); }
   var stagedId = stagedScreensaver();
   var saver = saverById(stagedId);
   if (!saver || saver.problem) {
     if (isRandomEnabled()) return advanceRandomSaver();
     return;
   }
+  if (isRandomEnabled() && (saverMissingHa(saver) || saverMinEntitiesError(saver))) {
+    return advanceRandomSaver();
+  }
+  // A webOS update may add a web-runtime saver while LG's app manager still
+  // has the old QML runner cached. Do not remove its working QML files or
+  // change the app manifest during startup: the saver could still be showing.
+  // Re-selecting the saver goes through switchTo(), which closes it before
+  // changing runners and staging the new files.
   try {
-    var staged = path.join(SCREENSAVER_DIR, 'qml', 'main.qml');
+    var appInfo = JSON.parse(fs.readFileSync(path.join(SCREENSAVER_APP_DIR, 'appinfo.json'), 'utf8'));
+    if ((appInfo.type === 'web') !== (saver.runtime === 'web')) {
+      console.log('screensaver: "' + saver.id + '" needs to be re-selected to change its runner safely');
+      return;
+    }
+  } catch (eInfo) {}
+  try {
+    var staged = saver.runtime === 'web'
+      ? path.join(SCREENSAVER_DIR, saver.main)
+      : path.join(SCREENSAVER_DIR, 'qml', 'main.qml');
     var before = fs.existsSync(staged) ? fs.readFileSync(staged, 'utf8') : '';
     stageSaverFiles(saver, screensaverBrightness(), screensaverChoice(saver));
     // An old id stored is written again as the one it now is.
@@ -1178,6 +2146,64 @@ function launchedShowing() {
  * remote cannot close it (G3, webOS 9.2.2). The remote's keys are watched
  * while it shows, and any of them closes it.
  */
+// Told when a screen saver launched directly opens or closes (lib/saverpoweroff).
+var launchedListeners = [];
+function onLaunchedChange(fn) { launchedListeners.push(fn); }
+
+/*
+ * Whether the screen saver launched directly is still running, asked of sam:
+ * launchedShowing answers from what was last seen.
+ */
+function launchedRunning(cb) {
+  if (!launchedDirectly || !lunaFn) return cb(false);
+  screensaverRunning(function (running) { cb(running !== false); });
+}
+
+/*
+ * The app in front, watched while a screen saver launched directly shows. A
+ * G3 (webOS 10.3) put HDMI 2 in front as a PS5 woke it over HDMI-CEC, with
+ * the screen saver still drawn over it and holding the video decoder: no key
+ * was pressed, so nothing closed it, and the input showed only after the
+ * screen saver closed. Any other app or input coming to the front closes it.
+ * sam's front stays what was there before (Home) while it shows.
+ */
+var FRONT_POLL_MS = 1000;
+var frontPollMs = FRONT_POLL_MS;
+var frontTimer = null;
+var frontUnder = null;
+
+function stopFrontWatch() {
+  if (frontTimer) clearTimeout(frontTimer);
+  frontTimer = null;
+  frontUnder = null;
+}
+
+function startFrontWatch() {
+  stopFrontWatch();
+  var generation = launchGeneration;
+  // The first look, at once, is what is under it.
+  (function look(delay) {
+    frontTimer = setTimeout(function () {
+      if (!launchedDirectly || generation !== launchGeneration || !lunaFn) return;
+      lunaFn('com.webos.applicationManager/getForegroundAppInfo', {}, function (fg) {
+        if (!launchedDirectly || generation !== launchGeneration) return;
+        var id = fg && fg.returnValue !== false && fg.appId;
+        if (id && id !== SCREENSAVER_APP_ID) {
+          if (frontUnder === null) frontUnder = id;
+          else if (id !== frontUnder) {
+            console.log('screensaver: ' + inputKeyFn(id) + ' came to the front; closing the screen saver');
+            frontUnder = null;
+            return closeLaunched(function () {});
+          }
+        }
+        look(frontPollMs);
+      });
+    }, delay);
+    // Not what keeps the server, or a test, running.
+    if (frontTimer.unref) frontTimer.unref();
+  })(0);
+}
+
 function setLaunched(on) {
   var was = launchedDirectly;
   if (on) {
@@ -1193,6 +2219,9 @@ function setLaunched(on) {
   launchedDirectly = on;
   launchGeneration++;
   watchKeysFn(on);
+  if (on) startFrontWatch();
+  else stopFrontWatch();
+  for (var i = 0; i < launchedListeners.length; i++) launchedListeners[i](on);
 }
 
 function closeLaunched(cb) {
@@ -1207,7 +2236,9 @@ function closeLaunched(cb) {
   });
 }
 
-function keyPressed() {
+function keyPressed(code) {
+  saverInputAt = Date.now();
+  if (code === BTN_LEFT && !launchedDirectly) return pointerUsed();
   if (!launchedDirectly || !lunaFn) return;
   console.log('screensaver: a remote key closes the screen saver');
   closeLaunched(function () {});
@@ -1227,12 +2258,39 @@ function adoptLaunched() {
   });
 }
 
+/*
+ * Whether an app holds the video decoder, as a screen saver that plays video
+ * starts (#1599). Kodi paused keeps its video, and LG's screen saver comes
+ * over a paused video: the Video screen saver's own video then took the TV's
+ * one decoder, failed, and left Kodi unable to resume. A pipeline holding a
+ * video decoder (VDEC) is one an app has: the TV's own inputs, HDMI and Live
+ * TV (type "tv"), are left out, as the TV takes those back as it likes, and
+ * Glasshouse Home lets its video go before the TV's screen saver can come.
+ * cb({ ok, busy, apps }): busy null where the TV would not say.
+ */
+function videoBusy(cb) {
+  if (!lunaFn) return cb({ ok: true, busy: null, apps: [] });
+  lunaFn('com.webos.media/getActivePipelines', {}, function (r) {
+    var list = Array.isArray(r) ? r : (r && Array.isArray(r.pipelines) ? r.pipelines : null);
+    if (!list) return cb({ ok: true, busy: null, apps: [] });
+    var apps = [];
+    var busy = list.some(function (p) {
+      if (!p || p.type === 'tv' || !Array.isArray(p.resource)) return false;
+      var holds = p.resource.some(function (x) { return x && /^VDEC/.test(String(x.resource || '')); });
+      if (holds) apps.push(String(p.currentAppId || p.appId || p.type || ''));
+      return holds;
+    });
+    cb({ ok: true, busy: busy, apps: apps });
+  });
+}
+
 function launchScreensaverApp(cb) {
   // tvpower's refusal also protects playback. An unavailable media service
   // is not evidence that nothing is playing, including on older firmware.
   mediaStateFn(function (media) {
-    if (!media) return cb(false, msg('srv.saver.unknownPlayback', 'the TV could not check whether anything is playing'));
-    if (media.state === 'playing' && media.fullScreen) {
+    var homeVideo = homeVideoBackgroundFn();
+    if (!media && !homeVideo) return cb(false, msg('srv.saver.unknownPlayback', 'the TV could not check whether anything is playing'));
+    if (media && media.state === 'playing' && media.fullScreen && !homeVideo) {
       return cb(false, msg('srv.saver.playing', 'the TV does not start a screen saver while something is playing'));
     }
     // The request and media checks can take seconds. Do not cover an input
@@ -1330,6 +2388,11 @@ function trigger(cb) {
       });
     }
 
+    var activeSaver = saverById(stagedScreensaver());
+    var minErr = saverMinEntitiesError(activeSaver);
+    if (minErr) return cb({ ok: false, error: minErr });
+    if (saverMissingHa(activeSaver)) return cb({ ok: false, error: NEEDS_HA_ERROR });
+
     lunaFn('com.webos.applicationManager/getForegroundAppInfo', {}, function (fg) {
       var fgId = (fg && fg.appId) ? inputKeyFn(fg.appId) : '';
       if (names.isHdmiKey(fgId) || fgId === 'livetv') {
@@ -1379,18 +2442,34 @@ function trigger(cb) {
   }
 }
 
+// The staged screen saver's declared entities: what /api/entity may serve.
+function screensaverEntities() {
+  return stagedEntities;
+}
+
+// Optional custom label set for an active screen saver entity.
+function screensaverEntityLabel(entityId) {
+  return (stagedEntityLabels && stagedEntityLabels[entityId]) || '';
+}
+
 module.exports = {
+  videoBusy: videoBusy,
   SCREENSAVER_APP_DIR: SCREENSAVER_APP_DIR,
   SCREENSAVER_DIR: SCREENSAVER_DIR,
   USER_SAVERS_DIR: USER_SAVERS_DIR,
   catalog: catalog,
+  invalidateCatalog: invalidateCatalog,
+  validateFolder: validateFolder,
+  migrateRetiredBuiltins: migrateRetiredBuiltins,
   init: init,
   clearStagedScreensaver: clearStagedScreensaver,
+  stagedCopyMounted: stagedCopyMounted,
   unmountScreensaver: unmountScreensaver,
   screensaverLevel: screensaverLevel,
   screensaverBrightness: screensaverBrightness,
   screensaverMode: screensaverMode,
   screensaverList: screensaverList,
+  previewFile: previewFile,
   switching: switching,
   detectExternal: detectExternal,
   heldBack: heldBack,
@@ -1400,6 +2479,13 @@ module.exports = {
   slowSwitch: slowSwitch,
   allowedAnyway: allowedAnyway,
   setScreensaver: setScreensaver,
+  setSaverEntities: setSaverEntities,
+  setSaverColor: setSaverColor,
+  screensaverColor: function () {
+    var mode = screensaverMode();
+    if (mode === 'random') mode = stagedScreensaver();
+    return screensaverColor(saverById(mode));
+  },
   screensaverChoice: function () {
     var mode = screensaverMode();
     if (mode === 'random') mode = stagedScreensaver();
@@ -1417,8 +2503,13 @@ module.exports = {
   onPowerChange: onPowerChange,
   stagedScreensaver: stagedScreensaver,
   restageScreensaver: restageScreensaver,
+  screensaverEntities: screensaverEntities,
+  screensaverEntityLabel: screensaverEntityLabel,
   launchedShowing: launchedShowing,
+  launchedRunning: launchedRunning,
+  onLaunchedChange: onLaunchedChange,
   keyPressed: keyPressed,
+  pointerUsed: pointerUsed,
   adoptLaunched: adoptLaunched,
   trigger: trigger
 };

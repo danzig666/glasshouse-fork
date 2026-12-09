@@ -65,15 +65,14 @@ The limits are counted by [watch time](metrics.md#watch-time), so they apply onl
 ![System updates: Block TV software updates, set to Blocked](../screenshots/advanced-updates.png)
 
 * **Block TV software updates:** Stops the TV installing LG's system updates, which can take away the access Glasshouse runs with. Apps and Glasshouse's own updates are unaffected.
+* **Update apps automatically:** Updates apps from LG's store by themselves, LG's `option.appUpdateMode` set to `auto` (`manual` as LG ships it). LG keeps this switch out of its settings menus. Shown only where the TV has the setting.
 
-## Display and ambient light
+## Display
 
 ![Display: the LG logo switch](../screenshots/advanced-display.png)
 
 * **12-hour clock:** Shows the time as `9:40 PM` rather than `21:40` on the TV dashboard, Glasshouse Home and the clock screen savers. Sets the TV's `timeFormat` preference (`HH12` or `HH24`), which webOS seeds as `HH12` by default and gives no menu switch for.
 * **LG logo:** Controls whether the LG logo animation displays during power-on and power-off (LG Logo Display).
-* **Ambient light (PicCap):** When PicCap is installed, captures on-screen content and streams it to a Hyperion server to drive ambient backlighting behind the TV. Turning it off stops video capture and the ambient lighting with it. See [PicCap and ambient light](../piccap.md) for how it works and setup details.
-* **Ambient light (Hue Sync):** When the Hue Sync app is installed, starts and stops its streaming of what is on screen to Philips Hue and Ambience lights. Turning it off stops the streaming and the light with it. See [Hue Sync](../huesync.md) for setup details.
 
 ## HDMI inputs
 
@@ -88,7 +87,7 @@ Per-port settings for HDMI Deep Colour (extended bandwidth for 4K HDR). Each inp
 * **SIMPLINK (HDMI-CEC):** Enables CEC control and auto power synchronization with connected devices over HDMI.
 * **IP control:** Enables external IP control protocol support.
 * **Auto device detection:** LG's own setting. Finds devices the TV can show on its Home Dashboard and control, from set-top boxes to smart lights, plugs, and switches. To do it, the TV looks up every address on the home network, which a network-wide ad blocker such as Pi-hole records as hundreds of requests. On some TVs, webOS 11 among them, those lookups carry on with this off.
-* **Network device scans:** Glasshouse's own switch for those lookups. Off, they stop on every TV, whatever Auto device detection is set to, and the TV finds no new devices for the Home Hub or LG's device setup. Off also stops the Magic Remote controlling a set-top box through LG's universal control. Leave it on if you use one. It stays off across restarts.
+* **Network device scans:** Glasshouse's own switch for those lookups. Off, Glasshouse replaces the scanner's program with a script that exits, and the TV cannot use it to find new devices for the Home Hub or LG's device setup. Off also stops the Magic Remote controlling a set-top box through LG's universal control. Leave it on if you use one. The preference stays off across restarts. The switch shows the saved preference, not a live verification that scanning has stopped; a C4 owner reports periodic scans with it off on webOS 10.3.1, which remains unresolved ([research](../development/TV-RESEARCH.md#lgs-device-scans-webos-922-c2-244)).
 
 ## Front lights
 
@@ -96,6 +95,12 @@ Per-port settings for HDMI Deep Colour (extended bandwidth for 4K HDR). Each inp
 
 * **Standby light:** Toggles the red standby indicator LED located on the front bezel of the TV.
 
+## Service menu
+
+Opens LG's engineering menus (**In Start** and **EZ Adjust**), unlocks the full menu on firmware that restricts it, and sends the default `0413` PIN to the TV without picking up the remote. See [Service menu access](service-menu.md).
+
 ![System tab: Quick Boot, Stay connected when off, Always Ready, nightly power-down and Wake-on-LAN, the On and Off Timers, screen-time limits, system updates, LG logo, sound, HDMI inputs, devices and the standby light](../screenshots/advanced.png)
 
-*The TV's own settings, grouped as Power & standby, Timers, Screen time, System updates, Display, Sound, HDMI inputs, Devices and Front lights.*
+*The TV's own settings, grouped as Power & standby, Timers, Screen time, System updates, Display, Sound, HDMI inputs, Devices, Front lights and Service menu.*
+
+PicCap and Hue Sync have their own [Ambient Light](ambient-light.md) page.
