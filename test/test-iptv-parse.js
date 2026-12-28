@@ -22,6 +22,19 @@ function readM3u(text, size) {
   return { entries: out, guides: guides, reader: r };
 }
 
+function fallback(url, attrs) {
+  return readM3u('#EXTINF:-1 glasshouse-fallback="' + url + '" ' + (attrs || '') +
+    ',Live\nhttps://a.example/live.m3u8\n', 1).entries[0].fallback;
+}
+var backup = 'https://b.example/live.m3u8?quality=hd';
+assert.equal(fallback(backup), backup);
+assert.strictEqual(fallback(backup, 'radio="true"'), undefined);
+['https://a.example/live.m3u8', 'https://user:pass@b.example/live.m3u8', 'file:///tmp/x.m3u8',
+  'http://b.example/live.m3u8', 'https://b.example/live.ts', 'https://b.example/a.m3u8|Cookie=x',
+  'https://b.example/' + new Array(2050).join('a') + '.m3u8'].forEach(function (url) {
+  assert.strictEqual(fallback(url), undefined);
+});
+
 var M3U = '﻿#EXTM3U url-tvg="http://g.example/a.xml,http://g.example/b.xml.gz" x-tvg-url="http://g.example/c.xml"\r\n' +
   '#EXTINF:-1 tvg-id="hs1.uk" tvg-name="HS1" tvg-logo="http://l.example/1.png" group-title="Sport, Live" tvg-chno="7",Harbour Sport 1, Live & Loud\r\n' +
   'http://s.example/live/u/p/1.m3u8\r\n' +
@@ -54,6 +67,45 @@ var M3U = '﻿#EXTM3U url-tvg="http://g.example/a.xml,http://g.example/b.xml.gz"
   assert.deepEqual(m.guides, ['http://g.example/a.xml', 'http://g.example/b.xml.gz', 'http://g.example/c.xml']);
 });
 console.log('  ✓ M3U: a BOM, CRLF, quoted commas, #EXTGRP, headers, DRM, films and series, in chunks of any size');
+
+// Kodi's stream and manifest headers before #EXTINF, as its DRM properties can be: the entry after them needs them.
+(function () {
+  var m = readM3u('#EXTM3U\n#KODIPROP:inputstream.adaptive.stream_headers=User-Agent=X\n#EXTINF:-1,Ahead\nhttp://s.example/1.mpd\n' +
+    '#EXTINF:-1,Plain\nhttp://s.example/2.m3u8\n#KODIPROP:inputstream.adaptive.manifest_headers=Referer=http://r\nhttp://s.example/3.mpd\n', 16);
+  assert.deepEqual(m.entries.map(function (e) { return [e.name, e.headers]; }), [['Ahead', true], ['Plain', false], ['Channel 3', true]]);
+  console.log('  ✓ M3U: Kodi\'s stream and manifest headers count before #EXTINF too, and only for the entry after them');
+})();
+
+// DASH with a licence the TV can use plays (lib/iptv-drm), also with its Kodi properties before #EXTINF; DRM on HLS does not.
+(function () {
+  var m = readM3u('#EXTM3U\n#EXTINF:-1,Licensed\n#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\n' +
+    '#KODIPROP:inputstream.adaptive.license_key=https://l.example/wv\nhttps://s.example/4.mpd\n' +
+    '#KODIPROP:inputstream.adaptive.license_type=com.microsoft.playready\n#EXTINF:-1,Before\nhttps://s.example/live?id=5\n' +
+    '#EXTINF:-1,On HLS\n#KODIPROP:inputstream.adaptive.license_type=com.microsoft.playready\nhttps://s.example/6.m3u8\n' +
+    '#EXTINF:-1,Plain\nhttps://s.example/7.m3u8\n' +
+    '#EXTINF:-1,Plain DASH\nhttps://s.example/xmpd\n', 5);
+  assert.deepEqual(m.entries.map(function (e) { return [e.name, e.drm, e.dash]; }), [
+    ['Licensed', false, '{"drm":"widevine","license":"https://l.example/wv"}'],
+    ['Before', false, '{"drm":"playready"}'],
+    ['On HLS', true, undefined],
+    ['Plain', false, undefined],
+    ['Plain DASH', false, undefined]]);
+  assert.equal(m.entries[0].props, undefined, 'only what is kept for the link');
+})();
+console.log('  ✓ M3U: DASH channels keep the DRM the TV can play, and DRM on HLS is marked');
+
+var radio = readM3u('#EXTM3U\n' +
+  '#EXTINF:-1 radio="true",Kodi Radio\nhttp://r.example/1.mp3\n' +
+  '#EXTINF:-1 tvg-type="radio",Typed Radio\nhttp://r.example/2.aac\n' +
+  '#EXTINF:-1 radio="false",Not Radio\nhttp://r.example/3.m3u8\n' +
+  '#EXTINF:-1 group-title="Radio",Named Only\nhttp://r.example/4.m3u8\n' +
+  '#EXTINF:-1 tvg-id="BBCRadio1.uk" group-title="UK",BBC Radio 1\nhttp://r.example/5.m3u8\n' +
+  '#EXTINF:-1 tvg-id="BBCRadioAsianNetwork.uk" group-title="UK",BBC Asian Network\nhttp://r.example/6.m3u8\n' +
+  '#EXTINF:-1 group-title="UK",Classic FM\nhttp://r.example/7.mp3\n' +
+  '#EXTINF:-1 group-title="Music",Radio Italia TV\nhttp://r.example/8.m3u8\n' +
+  '#EXTINF:-1 group-title="UK",BBC One\nhttp://r.example/9.m3u8\n').entries;
+assert.deepEqual(radio.map(function (e) { return e.radio; }), [true, true, false, true, true, true, true, false, false]);
+console.log('  ✓ M3U: explicit tags, Radio groups, radio names/tvg-ids and audio extensions mark radio; radio="false" and Radio TV channels stay TV');
 
 var bare = readM3u('#EXTINF:-1,One\nhttp://x.example/1\n');
 assert.equal(bare.entries.length, 1);
@@ -108,6 +160,27 @@ assert.equal(parse.xtreamArchiveUrl('http://p.test', 'u', 'p', '7', Date.UTC(202
   'http://p.test/timeshift/u/p/60/2026-01-02:03-04/7.ts');
 console.log('  ✓ an archive address names its start in the panel\'s own time, from its clock');
 
+function archiveOf(attrs, url, header) {
+  return readM3u('#EXTM3U ' + (header || '') + '\n#EXTINF:0 ' + attrs + ',Harbour TV\n' + (url || 'http://f.test/hs1/index.m3u8?token=T') + '\n').entries[0].archive;
+}
+assert.equal(archiveOf('timeshift="7"'), 7);
+assert.equal(archiveOf('tvg-rec="3"'), 3);
+assert.equal(archiveOf('catchup="flussonic" catchup-days="5" tvg-rec="3"'), 5);
+assert.equal(archiveOf('timeshift="7"', 'https://f.test/a/hs1/video.m3u8'), 7);
+assert.equal(archiveOf('tvg-rec="2" catchup="fs"', '', 'catchup="shift"'), 2, 'the entry\'s own kind goes first');
+[archiveOf('timeshift="0"'), archiveOf(''), archiveOf('timeshift="-2"'), archiveOf('catchup="shift" catchup-days="5"'),
+  archiveOf('tvg-rec="2"', '', 'catchup="append"'), archiveOf('timeshift="7" radio="true"'),
+  archiveOf('timeshift="7"', 'http://f.test/index.m3u8'), archiveOf('timeshift="7"', 'http://f.test/live/1.m3u8'),
+  archiveOf('timeshift="7"', 'http://f.test/hs1/mpegts')].forEach(function (days) { assert.strictEqual(days, 0); });
+var programme = Date.UTC(2026, 10, 18, 23, 30);
+assert.equal(parse.flussonicArchiveUrl('http://f.test:81/hs1/index.m3u8?token=T%2F1&nostub=1', programme + 900, 44.5),
+  'http://f.test:81/hs1/index-1795044600-2700.m3u8?token=T%2F1&nostub=1');
+assert.equal(parse.flussonicArchiveUrl('https://f.test/a/hs1/mono.m3u8', programme, 60), 'https://f.test/a/hs1/mono-1795044600-3600.m3u8');
+['http://f.test/hs1/mpegts', 'http://f.test/1.m3u8', 'http://f.test/?u=http://o.test/hs1/index.m3u8', 'rtmp://f.test/hs1/index.m3u8', '', null].forEach(function (url) {
+  assert.strictEqual(parse.flussonicArchiveUrl(url, programme, 60), null);
+});
+console.log('  ✓ M3U: days of archive on a Flussonic address, and a programme\'s own address on the same host with the same query');
+
 assert.equal(parse.maybeBase64('TGl2ZTogTGVlZHMgdiBGdWxoYW0='), 'Live: Leeds v Fulham');
 assert.equal(parse.maybeBase64('News'), 'News');
 assert.equal(parse.maybeBase64('Sport'), 'Sport');
@@ -117,8 +190,8 @@ console.log('  ✓ short EPG text is decoded only when it is base64 of real UTF-
 // ---------------------------------------------------------------- XMLTV
 
 var XML = '<?xml version="1.0"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd" [<!ENTITY boom "x">]>\n<tv>' +
-  '<channel id="hs1.uk"><display-name>Harbour Sport 1</display-name></channel>' +
-  '<channel id="other"><display-name lang="en">World &amp; Today</display-name></channel>' +
+  '<channel id="hs1.uk"><display-name>Harbour Sport 1</display-name><icon src="https://img.test/a?x=1&amp;y=2"/></channel>' +
+  '<channel id="other"><display-name lang="en">World &amp; Today</display-name><icon src="http://user:pass@img.test/a"/></channel>' +
   '<programme start="20261031150000 +0000" stop="20261031170000 +0000" channel="hs1.uk">' +
   '<title lang="de">Fussball</title><title lang="en">Leeds v Fulham &#8211; Live</title><desc>&boom; &lt;b&gt;</desc></programme>' +
   '<programme start="202610311700 +0100" channel="hs1.uk"><title><![CDATA[Final <Score>]]></title></programme>' +
@@ -128,6 +201,8 @@ var XML = '<?xml version="1.0"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd" [<!ENTITY boom
   var chans = [], progs = [];
   feed(new parse.XmltvReader(function (c) { chans.push(c); }, function (p) { progs.push(p); }), XML, size);
   assert.equal(chans.length, 2, 'chunks of ' + size);
+  assert.equal(chans[0].icon, 'https://img.test/a?x=1&y=2');
+  assert.strictEqual(chans[1].icon, undefined);
   assert.deepEqual(chans[1].names, ['World & Today']);
   assert.equal(progs.length, 3, 'chunks of ' + size);
   assert.equal(progs[0].title, 'Leeds v Fulham – Live');
@@ -160,6 +235,74 @@ assert.deepEqual(parse.matchGuide([
 ], guide), { a: 'hs1.uk', b: 'wt.uk' });
 console.log('  ✓ a guide id is matched exactly, or loosely only where one guide channel matches');
 
+// epgshare01's UK guide lists Channel.5.uk with no programmes and Channel.5.HD.uk with them.
+var twins = { ids: { 'S4C.uk': true },
+  byNorm: { channel5uk: ['Channel.5.uk', 'Channel.5.HD.uk'], s4cuk: ['S4C.uk', 'S4C.HD.uk'], news: ['news.a', 'news.b'] } };
+var twinWanted = [
+  { key: 'a', epgId: 'Channel5.uk', name: 'Channel 5' },
+  { key: 'b', epgId: 'S4C.uk', name: 'S4C' },
+  { key: 'c', epgId: '', name: 'News' }
+];
+assert.deepEqual(parse.guideVariants(twinWanted, twins, parse.matchGuide(twinWanted, twins)),
+  { a: ['Channel.5.uk', 'Channel.5.HD.uk'], b: ['S4C.HD.uk'] });
+console.log('  ✓ a channel\'s other entries in a guide are the same ID apart from HD, never two channels that share a name');
+
+var variants = { ids: {}, names: {}, aliases: {}, byNorm: {} };
+variants.aliases[parse.guideAlias('Channel 5 HD')] = ['hd'];
+variants.aliases[parse.guideAlias('Channel 5+1')] = ['later'];
+variants.aliases[parse.guideAlias('U and W')] = ['west', 'east'];
+assert.deepEqual(parse.matchGuide([
+  { key: 'a', name: '5 HD' }, { key: 'b', name: '5 +1' }, { key: 'c', name: 'U&W' }, { key: 'd', name: '5' }
+], variants), { a: 'hd', b: 'later' });
+assert.equal(parse.guideAlias('U&DaveJaVu'), parse.guideAlias('U and Dave ja vu'));
+assert.notEqual(parse.guideAlias('5Drama'), parse.guideAlias('Channel 5'));
+variants.names['5hd'] = ['exact'];
+variants.ids.own = true;
+variants.byNorm = { quayuk: ['by.id'], quay: ['by.name'], udave: ['by.alias'] };
+assert.deepEqual(parse.matchGuide([
+  { key: 'a', name: '5 HD' }, { key: 'b', epgId: 'own', name: '5 HD' }, { key: 'c', epgId: 'Quay.uk', name: 'Quay' }, { key: 'd', name: 'U and Dave HD' }
+], variants), { a: 'exact', b: 'own', c: 'by.id', d: 'by.alias' }, 'its ID before a name, loosely too');
+
+// iptv-org's lists end a name with notes about the stream, which no guide has.
+var noted = { ids: {}, aliases: { '5 hd': ['five'] }, names: { quayone: ['one'], quaytwo: ['two'], quaytwohd: ['two.hd'] },
+  byNorm: { quayone: ['one'], quaytwo: ['two', 'two.hd'], harbour: ['harbour'], itv1: ['itv.plus1'] } };
+assert.deepEqual(parse.matchWithoutNotes([
+  { key: 'height', name: 'Quay One (1080p)' },
+  { key: 'both', name: 'Quay One (576i) [Not 24/7;Geo-blocked]' },
+  { key: 'apart', name: 'Quay One [Geo-blocked] [Not 24/7]' },
+  { key: 'sd', name: 'Quay Two (720p)' },
+  { key: 'hd', name: 'Quay Two HD (720p)' },
+  { key: 'alias', name: 'Channel 5 HD (1080p)' },
+  { key: 'loose', name: 'Harbour HD (1080p)' },
+  { key: 'plus', name: 'ITV1 (720p)' },
+  { key: 'later', name: 'Quay One +1 (720p)' },
+  { key: 'other', name: 'Quay One [+1]' },
+  { key: 'inside', name: 'Quay (1080p) One' },
+  { key: 'only', name: '(1080p)' }
+], noted, {}), { height: 'one', both: 'one', apart: 'one', sd: 'two', hd: 'two.hd', alias: 'five' }, 'by the whole name alone');
+// A guide that has the notes too: the name as it is written comes first.
+assert.deepEqual(parse.matchGuide([{ key: 'a', name: 'Quay One (1080p)' }, { key: 'b', name: 'Quay One (720p)' }, { key: 'c', name: 'Quay One' }],
+  { ids: {}, names: { 'quayone(1080p)': ['high'], 'quayone(720p)': ['low'], quayone: ['plain'] }, byNorm: {} }), { a: 'high', b: 'low', c: 'plain' });
+console.log('  ✓ iptv-org\'s notes after a name are left out where the whole name matches nothing; HD and +1 still tell channels apart');
+
+// The entry the owner chose, in the guide it was chosen from, and nothing in its place.
+var byHand = { feed: 'f1', feeds: ['f1', 'f2'], ids: { one: true, 'two.hd': true }, aliases: {},
+  names: { quayone: ['one'], quaytwohd: ['two.hd'], lantern: ['a', 'b'] }, byNorm: { quayone: ['one'], quaytwo: ['two', 'two.hd'] } };
+var chosen = [
+  { key: 'other', name: 'Quay One', choice: { feed: 'f1', id: 'two.hd', name: 'Quay Two HD' } },
+  { key: 'renamed', name: 'Quay One', choice: { feed: 'f1', id: 'two.hd', name: 'Quay Three' } },
+  { key: 'relabelled', name: 'Quay One', choice: { feed: 'f1', id: 'two.old', name: 'Quay  two HD' } },
+  { key: 'gone', name: 'Quay One (1080p)', epgId: 'one', choice: { feed: 'f1', id: 'nine', name: 'Quay Nine' } },
+  { key: 'twice', name: 'Quay One', choice: { feed: 'f1', id: 'nine', name: 'Lantern' } },
+  { key: 'elsewhere', name: 'Quay One', choice: { feed: 'f2', id: 'one', name: 'Quay One' } },
+  // Its guide has another link now: its ID can be another channel's there, so its name decides.
+  { key: 'moved', name: 'Harbour', choice: { feed: 'f0', id: 'two.hd', name: 'Quay One' } },
+  { key: 'another', name: 'Harbour', choice: { feed: 'f0', id: 'one', name: 'Harbour One' } }
+];
+assert.deepEqual(parse.matchGuide(chosen, byHand), { other: 'two.hd', renamed: 'two.hd', relabelled: 'two.hd', moved: 'one' });
+assert.deepEqual([parse.matchWithoutNotes(chosen, byHand, {}), parse.guideVariants(chosen, byHand, {})], [{}, {}]);
+console.log('  ✓ a guide entry chosen by hand is the only one, in its own guide, by its ID and then its name');
+
 // ---------------------------------------------------------------- identity
 
 function fresh(url, name) {
@@ -185,9 +328,15 @@ console.log('  ✓ keys: the full URL first, a unique hint for a rotated token, 
 assert.equal(parse.imageType(toBuffer([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0])), 'image/png');
 assert.equal(parse.imageType(toBuffer('<html><body></body></html>')), null);
 assert.equal(parse.safeDerivedUrl('https://l.example/a.png'), true);
+assert.equal(parse.safeDerivedUrl('http://192.168.1.10:8001/logo.png'), true, 'private LAN addresses stay allowed');
 assert.equal(parse.safeDerivedUrl('http://user:pw@l.example/a.png'), false);
 assert.equal(parse.safeDerivedUrl('file:///etc/passwd'), false);
-console.log('  ✓ initials, logo types by their bytes, and derived links without credentials');
+['http://127.0.0.1:8080/api/caps', 'http://localhost:8080/x', 'http://sub.localhost/x',
+  'http://[::1]:8080/x', 'http://0.0.0.0:8080/x', 'http://2130706433:8080/x',
+  'http://0x7f000001/x', 'http://0177.0.0.1/x'].forEach(function (u) {
+  assert.equal(parse.safeDerivedUrl(u), false, 'loopback refused: ' + u);
+});
+console.log('  ✓ initials, logo types by their bytes, and derived links without credentials or loopback');
 
 // Event channels: the start and the title out of a channel's name.
 (function () {
@@ -257,5 +406,39 @@ console.log('  ✓ event channels: the owner\'s zone for a name with none, the n
 })();
 console.log('  ✓ event channels: none from a channel whose name merely holds a time, a date or a number');
 
+
+(function () {
+  var want = { 'UK| Harbour One FHD': 'fhd', 'Harbour One Full HD': 'fhd', 'Harbour 1080p': 'fhd', 'Harbour \u1da0\u1d34\u1d30': 'fhd', 'Harbour FHD HEVC': 'fhd',
+    'Harbour One HD': 'hd', 'Harbour \u1d34\u1d30 \u02b0\u1d49\u1d5b\u1d9c': 'hd', 'Harbour HD+': 'hd', 'Harbour 720p': 'hd',
+    '4K| Harbour': 'uhd', 'Harbour \u1d41\u1d34\u1d30': 'uhd', 'Harbour HD/4K': 'uhd', 'Harbour SD': 'sd', 'Harbour LQ': 'sd',
+    'Harbour One': '', 'HDHarbour': '', 'Harbour 24': '', '': '' };
+  Object.keys(want).forEach(function (n) { assert.strictEqual(parse.quality(n), want[n], JSON.stringify(n)); });
+  var marks = { 'VIP| Harbour \u1d3f\u1d2c\u1d42': ['raw'], 'Harbour RAW': ['raw'], 'Harbour FHD RAW': ['fhd', 'raw'], 'Harbour 4K HDR HEVC': ['uhd', 'hevc', 'hdr'],
+    'Harbour \u1d34\u1d30 \u02b0\u1d49\u1d5b\u1d9c': ['hd', 'hevc'], 'Harbour H.265': ['hevc'], 'Harbour RAW HD': ['hd', 'raw'], 'WWE Raw Talkers': [], 'Crawl': [], 'Harbour': [] };
+  Object.keys(marks).forEach(function (n) { assert.deepEqual(parse.marks(n), marks[n], JSON.stringify(n)); });
+})();
+console.log('  ✓ the picture quality a name claims, small capitals too, the best of several');
+
+(function () {
+  var bare = { 'VIP: HARBOUR SPORT 1 \u2074\u1d4f & \u00b3\u2078\u2074\u2070\u1d3e': 'harbour sport 1', 'UK: Harbour Sport 1 HEVC HD': 'harbour sport 1',
+    'Harbour One HD/4K': 'harbour one', '18:00 Quay - Harbour': '18:00 quay - harbour', 'IRL: Málaga TV \u25c9': 'malaga tv' };
+  Object.keys(bare).forEach(function (n) { assert.strictEqual(parse.bareName(n), bare[n], JSON.stringify(n)); });
+  assert.strictEqual(parse.regionOf('UK| SPORT \u1d34\u1d30'), 'UK');
+  assert.strictEqual(parse.regionOf('uk | News'), 'UK');
+  assert.strictEqual(parse.regionOf('Documentaries'), '');
+  assert.strictEqual(parse.wordMark('4k'), 'uhd');
+  assert.strictEqual(parse.wordMark('constructor'), '');
+})();
+console.log('  ✓ a name without its prefix and marks, a group\'s country, and the words that ask for a quality');
+
+(function () {
+  var want = { 'MP3': 'mp3', 'AAC': 'aac', 'AAC+': 'aac', 'OGG': 'ogg', 'FLAC': 'flac', 'AAC,H.264': 'aac', 'mp3': 'mp3', 'UNKNOWN': '', 'H.264': '', '': '' };
+  Object.keys(want).forEach(function (c) { assert.strictEqual(parse.codec(c), want[c], JSON.stringify(c)); });
+  assert.strictEqual(parse.codec(undefined), '');
+  assert.deepEqual(parse.soundMarks('mp3', 128), ['mp3']);
+  assert.deepEqual(parse.soundMarks('aac', 192), ['aac', 'hq']);
+  assert.deepEqual(parse.soundMarks('', 0), []);
+})();
+console.log('  ✓ a radio station\'s sound format from its codec, and the marks to filter by');
 
 console.log('ALL test-iptv-parse.js assertions passed!\n');

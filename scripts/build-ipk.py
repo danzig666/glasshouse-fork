@@ -11,10 +11,11 @@ webOS-Packager-Version). This script lays out the app directory and writes
 the manifest from what the packager produced.
 
 The server files are exactly deploy.sh's FILES, read from deploy.sh so there is
-one list, plus bin/homerelay, compiled here from native/homerelay (it needs
+one list, plus the static helpers not among them, compiled from native/ by tvbuild (with
 `pip install ziglang==0.14.1`). Nothing else from server/ goes in - in particular no config.json,
 which can hold a broker password.
 
+    npm ci                          # Terser for the staged server modules
     scripts/build-ipk.py            -> dist/<id>_<version>_all.ipk
                                        dist/<id>.manifest.json
 
@@ -41,7 +42,7 @@ REPO = 'https://github.com/rorygallagher2024/glasshouse'
 ICON_URI = ('https://raw.githubusercontent.com/rorygallagher2024/glasshouse/'
             'main/server/assets/dashboard-app/assets/icon130.png')
 
-EXECUTABLE = re.compile(r'(\.sh$|/tvwebctl$|^tvwebctl$)')
+EXECUTABLE = re.compile(r'(\.sh$|/tvwebctl$|^tvwebctl$|^bin/)')
 NATIVE = os.path.join(ROOT, 'native')
 
 
@@ -160,11 +161,21 @@ def stage(app, ver):
             data = compact_i18n(data)
         put(os.path.join(app, 'payload', 'server', rel), data,
             0o755 if EXECUTABLE.search(rel) else 0o644)
-    # The Magic Remote's Home relay for webOS 2 and 3 (server/lib/homerelay.js).
-    sys.path.insert(0, os.path.join(NATIVE, 'homerelay'))
-    import build as homerelay
-    homerelay.build(os.path.join(app, 'payload', 'server', 'bin', 'homerelay'))
-    return len(payload) + 1
+    # Leave tvweb.js alone. The updater reads its version line verbatim.
+    lib = os.path.join(app, 'payload', 'server', 'lib')
+    subprocess.run(['node', os.path.join(ROOT, 'scripts', 'compact-server.js'), lib], check=True)
+    subprocess.run([sys.executable, os.path.join(ROOT, 'scripts', 'check-es5.py')] +
+                   [os.path.join(lib, f) for f in sorted(os.listdir(lib)) if f.endswith('.js')], check=True)
+    sys.path.insert(0, NATIVE)
+    import tvbuild
+    # homerelay is in server/bin already, and so in FILES.
+    built = [name for name in tvbuild.SOURCES if 'bin/' + name not in payload]
+    for name in built:
+        tvbuild.build(name, os.path.join(app, 'payload', 'server', 'bin', name))
+    sys.path.insert(0, os.path.join(NATIVE, 'keyfilter'))
+    import build as keyfilter_build
+    keyfilter_build.build(os.path.join(app, 'payload', 'server', 'bin', keyfilter_build.SONAME))
+    return len(payload) + len(built) + 1
 
 
 def main():

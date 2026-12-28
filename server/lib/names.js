@@ -254,6 +254,10 @@ function inputAppId(key) {
   return APP_PREFIX + key;
 }
 
+// App IDs the remote's IPTV guide can return to.
+var GUIDE_RETURN_APPS = ['hdmi1', 'hdmi2', 'hdmi3', 'hdmi4', 'livetv'].map(inputAppId)
+  .concat(['netflix', 'youtube.leanback.v4', 'amazon', 'com.disney.disneyplus-prod']);
+
 /*
  * An input in the foreground, as the TV's settings name it with the short app
  * id after it: "Apple TV (HDMI2)". Without a name of its own it is the id.
@@ -346,6 +350,8 @@ var SOUND_OUTPUTS = {
   ext_speaker_arc: 'HDMI ARC',
   headphone: 'Headphone / AUX',
   bt_soundbar: 'Bluetooth',
+  // The C9's volume service names the same output this way.
+  ext_speaker_bt: 'Bluetooth',
   tv_external_speaker: 'TV Speaker + Optical',
   tv_speaker_bluetooth: 'TV Speaker + Bluetooth',
   // tv_speaker_bluetooth with the Bluetooth mode on surround, as the volume
@@ -353,7 +359,8 @@ var SOUND_OUTPUTS = {
   // offering the name sets the key.
   tv_speaker_bt_surround: 'TV Speaker + Bluetooth',
   tv_speaker_external_arc: 'TV Speaker + HDMI ARC',
-  wow_cast: 'LG WOWCAST',
+  wow_cast: msg('srv.lgs.soundOutput.wowCast', 'LG WOWCAST'),
+  tv_speaker_wow_cast: msg('srv.lgs.soundOutput.tvSpeakerWowCast', 'TV Speaker + WOWCAST'),
   mobile_phone: 'Mobile Phone',
   wisa_speaker: 'WiSA Speakers',
   external_speaker: 'External Speaker',
@@ -374,6 +381,17 @@ function soundOutput(raw) {
   };
 }
 
+function wowcastOutput(value) {
+  return value === 'wow_cast' || value === 'tv_speaker_wow_cast';
+}
+
+// The live state has display names, the audio service has route ids. The TV
+// can report the same Bluetooth output for headphones and speakers.
+function headphoneOutput(raw) {
+  var name = soundOutput(raw).display;
+  return /^(TV Speaker \+ )?(Headphones?( \/ AUX)?|Bluetooth|Bt Audio)$/i.test(name);
+}
+
 /*
  * The format of the sound being played, as the audio service's
  * tv/getAudioInputProperty names it: a C2 (webOS 9.2) gave pcm for an HDMI
@@ -390,6 +408,7 @@ var AUDIO_CODECS = {
   eac3atmos: 'Dolby Digital Plus',
   ac4: 'Dolby AC-4',
   truehd: 'Dolby TrueHD',
+  mat: 'Dolby TrueHD / MAT',
   dts: 'DTS',
   dtscd: 'DTS',
   dtsexpress: 'DTS Express',
@@ -513,6 +532,7 @@ module.exports = {
   isHdmiKey: isHdmiKey,
   shortAppId: shortAppId,
   inputAppId: inputAppId,
+  GUIDE_RETURN_APPS: GUIDE_RETURN_APPS,
   isInputAppId: isInputAppId,
   input: input,
   inputTitle: inputTitle,
@@ -522,6 +542,8 @@ module.exports = {
   pictureMode: pictureMode,
   SOUND_OUTPUTS: SOUND_OUTPUTS,
   soundOutput: soundOutput,
+  wowcastOutput: wowcastOutput,
+  headphoneOutput: headphoneOutput,
   audioCodec: audioCodec,
   audioImmersive: audioImmersive,
   LOGO_DIMMING: LOGO_DIMMING,

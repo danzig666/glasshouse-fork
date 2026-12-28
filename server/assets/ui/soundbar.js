@@ -57,7 +57,8 @@ function soundbarChoice(key, value) {
   if (key === 'i_curr_func') {
     const names = { 0: 'Wi-Fi', 1: 'Bluetooth', 2: 'Portable', 3: 'Aux', 4: 'OPT', 6: 'HDMI', 7: 'ARC',
       8: 'Spotify', 9: 'OPT 2', 10: 'HDMI 2', 11: 'HDMI 3', 12: 'LG TV', 13: 'Mic',
-      14: 'Chromecast', 15: 'OPT / HDMI ARC', 16: 'LG Optical', 17: 'FM', 18: 'USB', 19: 'USB 2', 20: 'HDMI eARC' };
+      14: 'Chromecast', 15: 'OPT / HDMI ARC', 16: 'LG Optical', 17: 'FM', 18: 'USB', 19: 'USB 2', 20: 'HDMI eARC',
+      21: t('srv.lgs.soundOutput.wowCast', 'LG WOWCAST') };
     return names[value] || t('audio.bar.inputId', 'Input {id}', { id: value });
   }
   if (key === 'i_back_light') {
@@ -171,7 +172,9 @@ function soundbarTVPlayback(stats) {
   const arc = stats.audio_output ? ['HDMI ARC', 'TV Speaker + HDMI ARC'].includes(stats.audio_output)
     : ['external_arc', 'ext_speaker_arc', 'tv_speaker_external_arc'].includes(stats.sound?.output_raw);
   const level = !stats.volume_control || stats.volume_control === 'level';
-  const volume = arc && level && Number.isInteger(stats.volume) && stats.volume >= 0 && stats.volume <= 100
+  // The sound system's own level where Glasshouse follows it, else the TV's.
+  const own = Number.isInteger(stats.sound_system_volume) ? stats.sound_system_volume : null;
+  const volume = arc && own !== null ? own : arc && level && Number.isInteger(stats.volume) && stats.volume >= 0 && stats.volume <= 100
     ? stats.volume : null;
   if (volume !== soundbarTVVolume) {
     soundbarTVVolume = volume;
